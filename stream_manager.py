@@ -88,6 +88,7 @@ from sites.xlovecam import (
 )
 from sites.myfreecams import username_from_url as myfreecams_username_from_url
 from sites.myfreecams import MyFreeCamsSiteAdapter
+from sites.chaturbate import ChaturbateSiteAdapter
 from sites.camsoda import wait_for_request as wait_for_camsoda_request
 from sites.bongacams_ru4 import (
     BongaCamsRu4SiteAdapter,
@@ -108,6 +109,7 @@ except ImportError:  # pragma: no cover - used when the helper module is unavail
 STRIPCHAT_ADAPTER = StripchatSiteAdapter() if StripchatSiteAdapter else None
 XLOVECAM_ADAPTER = XloveCamSiteAdapter()
 MYFREECAMS_ADAPTER = MyFreeCamsSiteAdapter()
+CHATURBATE_ADAPTER = ChaturbateSiteAdapter()
 BONGACAMS_RU4_ADAPTER = BongaCamsRu4SiteAdapter()
 
 
@@ -707,6 +709,7 @@ def _subprocess_kwargs() -> dict:
 
 
 YTDLP_PATH = _find_tool("yt-dlp")
+CURL_PATH = _find_tool("curl")
 FFMPEG_PATH = _find_tool("ffmpeg")
 FFPROBE_PATH = _find_tool("ffprobe")
 
@@ -1013,6 +1016,33 @@ class SharedPreviewWorker(QThread):
                 debug_exception("preview", f"Stripchat image conversion failed for {page_url}", e)
             return
 
+        if CHATURBATE_ADAPTER.matches(page_url):
+            try:
+                _wait_for_site_request(page_url)
+                frame_data = CHATURBATE_ADAPTER.preview_data(
+                    page_url,
+                    ytdlp_path=YTDLP_PATH,
+                    curl_path=CURL_PATH,
+                    ffmpeg_path=FFMPEG_PATH,
+                    user_agent=get_user_agent() or None,
+                    cookie_args=get_cookie_args(),
+                    subprocess_kwargs=_subprocess_kwargs(),
+                )
+                if frame_data:
+                    image_bytes, width, height = frame_data
+                    img = QImage(
+                        image_bytes, width, height, width * 3, QImage.Format_RGB888
+                    )
+                    pixmap = QPixmap.fromImage(img)
+                    if not pixmap.isNull():
+                        self._pixmap_cache[page_url] = pixmap
+                        self.preview_updated.emit(page_url, pixmap)
+                        return
+                debug_log("preview", f"Chaturbate preview unavailable for {page_url}")
+            except Exception as exc:
+                debug_exception("preview", f"Chaturbate preview failed for {page_url}", exc)
+            return
+
         if XLOVECAM_ADAPTER.matches(page_url):
             try:
                 frame_data = XLOVECAM_ADAPTER.preview_data(
@@ -1258,6 +1288,7 @@ class DownloadWorker(QThread):
         self.target_segment_count = 0
         self.automatic_split = False
         self._expected_output_stem = ""
+        self._chaturbate_stop = False
         os.makedirs(self.output_path, exist_ok=True)
 
     def _build_output_path(self, filename: str) -> str:
@@ -1625,6 +1656,126 @@ class DownloadWorker(QThread):
         self.is_running = False
         return True
 
+    def _run_chaturbate_download(self) -> bool:
+        """Record Chaturbate LL-HLS tracks through curl, then mux locally."""
+        if not CHATURBATE_ADAPTER.matches(self.stream_url):
+            return False
+
+        debug_log(
+            "download",
+            f"starting Chaturbate curl capture for {self.username}; "
+            f"split={self.split_enabled}/{self.split_mode}",
+        )
+        self.is_running = True
+        self._chaturbate_stop = False
+        self._started_at = time.time()
+        max_duration_seconds = 0
+        target_size_mb = 0
+        if self.split_enabled and self.split_mode == "during":
+            max_duration_seconds = calculate_stream_segment_duration_seconds(
+                self.stream_url,
+                self.segment_size_mb,
+                MAX_DOWNLOAD_RESOLUTION,
+                MAX_DOWNLOAD_FPS,
+            )
+            target_size_mb = self.segment_size_mb
+            self.log_signal.emit(
+                self.username,
+                f"📦 Chaturbate split target: {self.segment_size_mb} MB "
+                f"(estimated {max_duration_seconds}s)",
+            )
+        elif self.split_enabled:
+            self.log_signal.emit(
+                self.username,
+                f"📦 Post-recording split size limit: {self.segment_size_mb} MB per clip",
+            )
+
+        output_file = self._build_output_path(
+            _build_download_filename_stem(
+                self.filename_template,
+                self.stream_url,
+                self.username,
+                datetime.now(),
+                "unknown",
+                0,
+                self.segment_number if self._during_split else None,
+            ) + ".mp4"
+        )
+        self.resolution_signal.emit(self.stream_url, "", 0)
+        if self.manual_stop:
+            self.is_running = False
+            return True
+
+        def wrapped_log(message: str) -> None:
+            debug_log("download", f"Chaturbate {self.username}: {message}")
+            if "Muxing downloaded LL-HLS fragments" in message:
+                self.is_remuxing = True
+                self.remuxing_signal.emit(self.stream_url, True)
+            self.log_signal.emit(self.username, message)
+
+        def report_resolution(resolution: str, fps: int) -> None:
+            detected_fps = fps or MAX_DOWNLOAD_FPS
+            self._last_detected_format = (resolution, detected_fps)
+            self.resolution_signal.emit(self.stream_url, resolution, detected_fps)
+            self.log_signal.emit(
+                self.username,
+                f"📐 Chaturbate stream format: {resolution} ({detected_fps} fps)",
+            )
+
+        result = CHATURBATE_ADAPTER.download(
+            stream_url=self.stream_url,
+            output_file=output_file,
+            ytdlp_path=YTDLP_PATH,
+            curl_path=CURL_PATH,
+            ffmpeg_path=FFMPEG_PATH,
+            ffprobe_path=FFPROBE_PATH,
+            user_agent=get_user_agent() or None,
+            cookie_args=get_cookie_args(),
+            on_resolution=report_resolution,
+            on_log=wrapped_log,
+            should_stop=lambda: self.manual_stop or self._chaturbate_stop,
+            max_duration_seconds=max_duration_seconds,
+            target_size_mb=target_size_mb,
+            subprocess_kwargs=_subprocess_kwargs(),
+        )
+        self.is_remuxing = False
+        self.remuxing_signal.emit(self.stream_url, False)
+        output_exists = bool(
+            result.output_file
+            and os.path.isfile(result.output_file)
+            and os.path.getsize(result.output_file) > 0
+        )
+        self.automatic_split = (
+            result.split_requested and output_exists and not self.manual_stop
+        )
+        debug_log(
+            "download",
+            f"Chaturbate capture result for {self.username}: status={result.status}, "
+            f"output_exists={output_exists}, split_requested={result.split_requested}, "
+            f"message={result.message!r}",
+        )
+        if result.status == "error":
+            self.log_signal.emit(self.username, f"❌ Chaturbate: {result.message}")
+        elif result.status == "success":
+            self.log_signal.emit(self.username, "✓ Chaturbate recording completed")
+            elapsed = int(time.time() - self._started_at)
+            if not self.automatic_split and elapsed < AUTO_DOWNLOAD_DISABLE_SECONDS:
+                self.short_download_signal.emit(self.stream_url, elapsed)
+        elif result.status == "stopped":
+            self.log_signal.emit(self.username, "⏹ Chaturbate recording stopped")
+
+        if (
+            self.split_enabled
+            and self.split_mode == "after"
+            and output_exists
+            and result.output_file
+            and result.status in ("success", "stopped")
+        ):
+            self._post_recording_split(result.output_file)
+        self._chaturbate_stop = False
+        self.is_running = False
+        return True
+
     def _probe_resolution(self) -> tuple[str, int]:
         """Ask yt-dlp for the selected format's resolution + fps before
         starting the download. This is a best-effort guess from metadata
@@ -1691,6 +1842,9 @@ class DownloadWorker(QThread):
         try:
             if self.manual_stop:
                 debug_log("download", f"worker cancelled before start for {self.username}")
+                return
+            if self._run_chaturbate_download():
+                debug_log("download", f"Chaturbate adapter handled {self.username}")
                 return
             if self._run_myfreecams_download():
                 debug_log("download", f"MyFreeCams adapter handled {self.username}")
@@ -1873,6 +2027,12 @@ class DownloadWorker(QThread):
                     subprocess.CREATE_NEW_PROCESS_GROUP |
                     subprocess.CREATE_NO_WINDOW
                 )
+
+            debug_log(
+                "download",
+                f"recording input for {self.username}: "
+                f"{self._recording_url.split('?')[0]}",
+            )
 
             self.process = subprocess.Popen(cmd, **kwargs)
             debug_log(
@@ -2365,6 +2525,7 @@ class DownloadWorker(QThread):
         self._stripchat_stop = True
         self._xlovecam_stop = True
         self._myfreecams_stop = True
+        self._chaturbate_stop = True
 
         # Handle yt-dlp process if it exists
         proc = self.process
