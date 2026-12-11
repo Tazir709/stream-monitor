@@ -5,6 +5,9 @@ exec "$(dirname "$0")/Stream_Venv/bin/python3" "$0" "$@"
 
 import os
 import sys
+import atexit
+import logging
+from collections import deque
 from pathlib import Path
 
 IS_WINDOWS = sys.platform.startswith("win")
@@ -45,14 +48,13 @@ import tempfile
 import time
 import threading
 import math
-import traceback
 import psutil
 import re
 import json
 import shutil
 import string
 from enum import Enum
-from typing import Optional, Dict, Callable
+from typing import Optional, Dict
 from datetime import datetime
 from queue import Queue, Empty
 from dataclasses import dataclass
@@ -61,7 +63,7 @@ import requests
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTableWidget, QTableWidgetItem, QLabel, QPushButton, QLineEdit,
-    QTextEdit, QCheckBox, QStatusBar, QMessageBox, QHeaderView,
+    QTextEdit, QPlainTextEdit, QCheckBox, QStatusBar, QMessageBox, QHeaderView,
     QSplitter, QDialog, QFileDialog, QComboBox,
     QFormLayout, QDialogButtonBox, QSpinBox, QTabWidget, QScrollArea,
     QMenu, QSlider
@@ -113,26 +115,136 @@ CHATURBATE_ADAPTER = ChaturbateSiteAdapter()
 BONGACAMS_RU4_ADAPTER = BongaCamsRu4SiteAdapter()
 
 
-def debug_enabled() -> bool:
-    return os.environ.get("STREAM_MONITOR_DEBUG", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }
+class LogEventBridge(QObject):
+    record_added = Signal(int, int, str)
 
 
-def debug_log(component: str, message: str) -> None:
-    if not debug_enabled():
-        return
-    message = re.sub(
+class SessionLogHandler(logging.Handler):
+    """Keep a complete session log and a bounded set for the live viewer."""
+
+    def __init__(self, bridge: LogEventBridge):
+        super().__init__(logging.DEBUG)
+        fd, self.log_path = tempfile.mkstemp(
+            prefix="stream-monitor-session-",
+            suffix=".log",
+        )
+        os.close(fd)
+        self._stream = open(self.log_path, "w", encoding="utf-8")
+        self._records: deque[tuple[int, int, str]] = deque(maxlen=5000)
+        self._sequence = 0
+        self._bridge = bridge
+        self.setFormatter(logging.Formatter(
+            "%(asctime)s [%(threadName)s] [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        ))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.levelno == logging.DEBUG and not DEBUG_LOGGING_ENABLED:
+            return
+        try:
+            message = _redact_log_text(self.format(record))
+            self._stream.write(message + "\n")
+            self._stream.flush()
+            self._sequence += 1
+            self._records.append((self._sequence, record.levelno, message))
+            self._bridge.record_added.emit(
+                self._sequence, record.levelno, message
+            )
+        except Exception:
+            self.handleError(record)
+
+    def recent_records(
+        self,
+        after_sequence: int = 0,
+    ) -> list[tuple[int, int, str]]:
+        self.acquire()
+        try:
+            return [
+                entry for entry in self._records
+                if entry[0] > after_sequence
+            ]
+        finally:
+            self.release()
+
+    @property
+    def last_sequence(self) -> int:
+        self.acquire()
+        try:
+            return self._sequence
+        finally:
+            self.release()
+
+    def export_to(self, destination: str) -> None:
+        self.acquire()
+        try:
+            self._stream.flush()
+            shutil.copyfile(self.log_path, destination)
+        finally:
+            self.release()
+
+    def close(self) -> None:
+        self.acquire()
+        try:
+            if not self._stream.closed:
+                self._stream.flush()
+                self._stream.close()
+        finally:
+            self.release()
+        super().close()
+
+
+LOG_EVENT_BRIDGE = LogEventBridge()
+LOG_CAPTURE_HANDLER = SessionLogHandler(LOG_EVENT_BRIDGE)
+LOGGER = logging.getLogger("stream_monitor")
+LOGGER.setLevel(logging.DEBUG)
+LOGGER.propagate = False
+LOGGER.addHandler(LOG_CAPTURE_HANDLER)
+
+
+def _cleanup_session_log() -> None:
+    LOGGER.removeHandler(LOG_CAPTURE_HANDLER)
+    LOG_CAPTURE_HANDLER.close()
+    try:
+        os.remove(LOG_CAPTURE_HANDLER.log_path)
+    except FileNotFoundError:
+        pass
+
+
+atexit.register(_cleanup_session_log)
+
+
+def _redact_log_text(message: str) -> str:
+    return re.sub(
         r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>]*",
         r"\1?<query-redacted>",
         message,
         flags=re.IGNORECASE,
     )
-    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    thread_name = threading.current_thread().name
-    print(
-        f"[{timestamp}] [Debug] [{thread_name}] [{component}] {message}",
-        flush=True,
+
+
+def _component_logger(component: str) -> logging.Logger:
+    return logging.getLogger(f"stream_monitor.{component}")
+
+
+def _environment_debug_enabled() -> bool:
+    return os.environ.get("STREAM_MONITOR_DEBUG", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+DEBUG_LOGGING_ENABLED = _environment_debug_enabled()
+
+
+def debug_enabled() -> bool:
+    return DEBUG_LOGGING_ENABLED
+
+
+def debug_log(component: str, message: str) -> None:
+    if not debug_enabled():
+        return
+    _component_logger(component).debug(
+        message,
+        extra={"component": component},
     )
 
 
@@ -141,11 +253,14 @@ def debug_exception(
     message: str,
     exc: Optional[BaseException] = None,
 ) -> None:
-    if not debug_enabled():
-        return
-    debug_log(component, f"{message}: {exc!r}" if exc is not None else message)
-    if exc is not None:
-        traceback.print_exception(type(exc), exc, exc.__traceback__)
+    _component_logger(component).error(
+        message,
+        exc_info=(
+            (type(exc), exc, exc.__traceback__)
+            if exc is not None
+            else None
+        ),
+    )
 
 
 configure_debug_logging(debug_log, debug_exception)
@@ -1025,6 +1140,7 @@ class SharedPreviewWorker(QThread):
                     curl_path=CURL_PATH,
                     ffmpeg_path=FFMPEG_PATH,
                     user_agent=get_user_agent() or None,
+                    browser=BROWSER,
                     cookie_args=get_cookie_args(),
                     subprocess_kwargs=_subprocess_kwargs(),
                 )
@@ -1730,6 +1846,7 @@ class DownloadWorker(QThread):
             ffmpeg_path=FFMPEG_PATH,
             ffprobe_path=FFPROBE_PATH,
             user_agent=get_user_agent() or None,
+            browser=BROWSER,
             cookie_args=get_cookie_args(),
             on_resolution=report_resolution,
             on_log=wrapped_log,
@@ -1763,6 +1880,10 @@ class DownloadWorker(QThread):
                 self.short_download_signal.emit(self.stream_url, elapsed)
         elif result.status == "stopped":
             self.log_signal.emit(self.username, "⏹ Chaturbate recording stopped")
+        elif result.status == "ended":
+            self.log_signal.emit(
+                self.username, f"ℹ Chaturbate: {result.message}"
+            )
 
         if (
             self.split_enabled
@@ -2934,6 +3055,8 @@ QPushButton#removeBtn:hover { color: #ff6666; border-color: #7f2a2a; }
 /* Log */
 QTextEdit { background: #13131a; border: 1px solid #2a2a38; border-radius: 6px;
             padding: 4px; font-family: 'Courier New', monospace; font-size: 12px; }
+QPlainTextEdit { background: #13131a; border: 1px solid #2a2a38; border-radius: 6px;
+                 padding: 4px; font-family: 'Courier New', monospace; font-size: 12px; }
 
 /* Checkbox */
 QCheckBox { color: #aaa; spacing: 6px; }
@@ -3011,6 +3134,7 @@ def save_streams(stream_items: dict) -> None:
     payload = {
         "settings": {
             "user_agent": USER_AGENT,
+            "debug_logging_enabled": DEBUG_LOGGING_ENABLED,
             "output_folder": DOWNLOAD_OUTPUT,
             "secondary_download_enabled": SECONDARY_DOWNLOAD_ENABLED,
             "secondary_output_folder": SECONDARY_DOWNLOAD_OUTPUT,
@@ -3211,6 +3335,7 @@ class SettingsDialog(QDialog):
         general_page = QWidget()
         browser_page = QWidget()
         recording_page = QWidget()
+        debug_page = QWidget()
         general_form = QFormLayout(general_page)
         browser_form = QFormLayout(browser_page)
         recording_form = QFormLayout(recording_page)
@@ -3225,6 +3350,36 @@ class SettingsDialog(QDialog):
             scroll.setFrameShape(QScrollArea.Shape.NoFrame)
             scroll.setWidget(page)
             tabs.addTab(scroll, title)
+
+        debug_layout = QVBoxLayout(debug_page)
+        debug_toolbar = QHBoxLayout()
+        self.debug_logging_check = QCheckBox("Enable debug logging")
+        self.debug_logging_check.setChecked(DEBUG_LOGGING_ENABLED)
+        debug_toolbar.addWidget(self.debug_logging_check)
+        debug_toolbar.addStretch(1)
+        debug_toolbar.addWidget(QLabel("Level:"))
+        self._debug_log_filter = QComboBox()
+        self._debug_log_filter.addItem("All", logging.NOTSET)
+        self._debug_log_filter.addItem("Debug", logging.DEBUG)
+        self._debug_log_filter.addItem("Info", logging.INFO)
+        self._debug_log_filter.addItem("Warning", logging.WARNING)
+        self._debug_log_filter.addItem("Error", logging.ERROR)
+        debug_toolbar.addWidget(self._debug_log_filter)
+        self._debug_log_copy_btn = QPushButton("Copy logs")
+        self._debug_log_save_btn = QPushButton("Save log…")
+        self._debug_log_clear_btn = QPushButton("Clear console")
+        debug_toolbar.addWidget(self._debug_log_copy_btn)
+        debug_toolbar.addWidget(self._debug_log_save_btn)
+        debug_toolbar.addWidget(self._debug_log_clear_btn)
+        debug_layout.addLayout(debug_toolbar)
+
+        self._debug_log_view = QPlainTextEdit()
+        self._debug_log_view.setReadOnly(True)
+        self._debug_log_view.setMaximumBlockCount(5000)
+        self._debug_log_view.setPlaceholderText("Session logs will appear here.")
+        debug_layout.addWidget(self._debug_log_view, 1)
+        tabs.addTab(debug_page, "Debug Console")
+        self._debug_log_clear_sequence = 0
 
         # ── Download output ──
         self.out_input = QLineEdit(DOWNLOAD_OUTPUT)
@@ -3488,6 +3643,16 @@ class SettingsDialog(QDialog):
         self._load_from_globals()
 
         # Live-apply on change, same pattern the rest of the app already uses
+        self.debug_logging_check.toggled.connect(self._on_debug_logging_toggled)
+        self._debug_log_filter.currentIndexChanged.connect(
+            lambda: self._refresh_debug_log_view()
+        )
+        self._debug_log_copy_btn.clicked.connect(self._copy_debug_logs)
+        self._debug_log_save_btn.clicked.connect(self._save_debug_log)
+        self._debug_log_clear_btn.clicked.connect(self._clear_debug_console)
+        LOG_EVENT_BRIDGE.record_added.connect(self._on_debug_log_record)
+        self._refresh_debug_log_view()
+
         self.out_input.textChanged.connect(self._on_output_changed)
         self.secondary_download_check.toggled.connect(self._on_secondary_download_toggled)
         self.secondary_out_input.textChanged.connect(self._on_secondary_output_changed)
@@ -3511,6 +3676,68 @@ class SettingsDialog(QDialog):
         self.user_agent_input.textChanged.connect(self._on_user_agent_changed)
 
         self._update_bandwidth_labels()
+
+    def _debug_log_level_matches(self, level: int) -> bool:
+        minimum_level = self._debug_log_filter.currentData()
+        return minimum_level == logging.NOTSET or level >= minimum_level
+
+    def _refresh_debug_log_view(self) -> None:
+        visible: list[str] = []
+        for entry in LOG_CAPTURE_HANDLER.recent_records(
+            self._debug_log_clear_sequence
+        ):
+            if self._debug_log_level_matches(entry[1]):
+                visible.append(entry[2])
+        self._debug_log_view.setPlainText("\n".join(visible))
+        scrollbar = self._debug_log_view.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
+    def _on_debug_log_record(
+        self,
+        sequence: int,
+        level: int,
+        message: str,
+    ) -> None:
+        if (
+            sequence > self._debug_log_clear_sequence
+            and self._debug_log_level_matches(level)
+        ):
+            self._debug_log_view.appendPlainText(message)
+
+    def _on_debug_logging_toggled(self, enabled: bool) -> None:
+        global DEBUG_LOGGING_ENABLED
+        DEBUG_LOGGING_ENABLED = bool(enabled)
+        self.settings_changed.emit()
+        _component_logger("settings").info(
+            "Debug logging %s", "enabled" if enabled else "disabled"
+        )
+
+    def _copy_debug_logs(self) -> None:
+        QApplication.clipboard().setText(self._debug_log_view.toPlainText())
+
+    def _save_debug_log(self) -> None:
+        path = QFileDialog.getSaveFileName(
+            self,
+            "Save Session Log",
+            "stream-monitor-session.log",
+            "Log Files (*.log)",
+        )[0]
+        if not path:
+            return
+        if not path.lower().endswith(".log"):
+            path += ".log"
+        try:
+            LOG_CAPTURE_HANDLER.export_to(path)
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                "Could Not Save Log",
+                f"Unable to save the session log:\n{exc}",
+            )
+
+    def _clear_debug_console(self) -> None:
+        self._debug_log_clear_sequence = LOG_CAPTURE_HANDLER.last_sequence
+        self._debug_log_view.clear()
 
     def _load_from_globals(self):
         self.out_input.setText(DOWNLOAD_OUTPUT)
@@ -4056,10 +4283,20 @@ class StreamDownloaderGUI(QMainWindow):
     def _load_saved_streams(self):
         global SECONDARY_DOWNLOAD_ENABLED, SECONDARY_DOWNLOAD_OUTPUT
         global MINIMUM_FREE_SPACE_GB, FILENAME_TEMPLATE
+        global DEBUG_LOGGING_ENABLED
         saved = load_saved_streams()
         if not saved:
             return
         settings = saved.get("settings", {})
+
+        saved_debug_logging = settings.get("debug_logging_enabled")
+        if isinstance(saved_debug_logging, bool):
+            DEBUG_LOGGING_ENABLED = saved_debug_logging
+            self._settings_dialog.debug_logging_check.blockSignals(True)
+            self._settings_dialog.debug_logging_check.setChecked(
+                DEBUG_LOGGING_ENABLED
+            )
+            self._settings_dialog.debug_logging_check.blockSignals(False)
 
         saved_user_agent = str(settings.get("user_agent", "") or "").strip()
         if saved_user_agent:
@@ -4376,12 +4613,11 @@ class StreamDownloaderGUI(QMainWindow):
 
         # Table
         self._table = QTableWidget()
-        self._table.setColumnCount(12)  # Was 11
+        self._table.setColumnCount(10)
         self._table.setHorizontalHeaderLabels([
             "Preview", "Site", "Username", "Status", "Duration",
-            "Res", "FPS", "Auto", "DL", "Start", "Stop", "✕",
+            "INFO", "Auto", "DL", "Action", "✕",
         ])
-        # After setting the header labels, update the column settings:
 
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Fixed)   # Preview
@@ -4389,25 +4625,21 @@ class StreamDownloaderGUI(QMainWindow):
         hh.setSectionResizeMode(2, QHeaderView.Stretch) # Username
         hh.setSectionResizeMode(3, QHeaderView.Fixed)   # Status
         hh.setSectionResizeMode(4, QHeaderView.Fixed)   # Duration
-        hh.setSectionResizeMode(5, QHeaderView.Fixed)   # Res
-        hh.setSectionResizeMode(6, QHeaderView.Fixed)   # FPS
-        hh.setSectionResizeMode(7, QHeaderView.Fixed)   # Auto
-        hh.setSectionResizeMode(8, QHeaderView.Fixed)   # DL
-        hh.setSectionResizeMode(9, QHeaderView.Fixed)   # Start
-        hh.setSectionResizeMode(10, QHeaderView.Fixed)  # Stop
-        hh.setSectionResizeMode(11, QHeaderView.Fixed)  # ✕
+        hh.setSectionResizeMode(5, QHeaderView.Fixed)   # INFO
+        hh.setSectionResizeMode(6, QHeaderView.Fixed)   # Auto
+        hh.setSectionResizeMode(7, QHeaderView.Fixed)   # DL
+        hh.setSectionResizeMode(8, QHeaderView.Fixed)   # Action
+        hh.setSectionResizeMode(9, QHeaderView.Fixed)   # ✕
 
         self._table.setColumnWidth(0, 112)   # Preview
         self._table.setColumnWidth(1, 110)   # Site
         self._table.setColumnWidth(3, 90)    # Status
         self._table.setColumnWidth(4, 90)    # Duration
-        self._table.setColumnWidth(5, 80)    # Res
-        self._table.setColumnWidth(6, 48)    # FPS
-        self._table.setColumnWidth(7, 48)    # Auto
-        self._table.setColumnWidth(8, 36)    # DL
-        self._table.setColumnWidth(9, 85)    # Start
-        self._table.setColumnWidth(10, 85)   # Stop
-        self._table.setColumnWidth(11, 90)   # ✕
+        self._table.setColumnWidth(5, 128)   # INFO
+        self._table.setColumnWidth(6, 48)    # Auto
+        self._table.setColumnWidth(7, 36)    # DL
+        self._table.setColumnWidth(8, 88)    # Action
+        self._table.setColumnWidth(9, 90)    # ✕
         self._table.verticalHeader().setDefaultSectionSize(64)
         self._table.verticalHeader().setVisible(False)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -4527,19 +4759,15 @@ class StreamDownloaderGUI(QMainWindow):
         self._table.setCellWidget(row, 4, dur)
         self.download_timers[url] = dur
 
-        # Col 5 — resolution
-        res_lbl = QLabel("—")
-        res_lbl.setAlignment(Qt.AlignCenter)
-        res_lbl.setStyleSheet("font-size:11px; color:#555; font-family:'Courier New',monospace;")
-        self._table.setCellWidget(row, 5, res_lbl)
+        # Col 5 — combined resolution and frame rate
+        info_lbl = QLabel("—")
+        info_lbl.setAlignment(Qt.AlignCenter)
+        info_lbl.setStyleSheet(
+            "font-size:11px; color:#555; font-family:'Courier New',monospace;"
+        )
+        self._table.setCellWidget(row, 5, info_lbl)
 
-        # Col 6 — FPS
-        fps_lbl = QLabel("—")
-        fps_lbl.setAlignment(Qt.AlignCenter)
-        fps_lbl.setStyleSheet("font-size:11px; color:#555; font-family:'Courier New',monospace;")
-        self._table.setCellWidget(row, 6, fps_lbl)
-
-        # Col 7 — auto-start
+        # Col 6 — auto-start
         auto_cb = QCheckBox()
         auto_cb.setChecked(auto_start)
         auto_cb.setToolTip("Automatically start downloading when this stream goes live")
@@ -4550,39 +4778,31 @@ class StreamDownloaderGUI(QMainWindow):
         cb_lay.addWidget(auto_cb)
         cb_lay.setAlignment(Qt.AlignCenter)
         cb_lay.setContentsMargins(0, 0, 0, 0)
-        self._table.setCellWidget(row, 7, cb_wrap)
+        self._table.setCellWidget(row, 6, cb_wrap)
 
-        # Col 8 — DL indicator
+        # Col 7 — DL indicator
         dl_lbl = QLabel("—")
         dl_lbl.setAlignment(Qt.AlignCenter)
         dl_lbl.setStyleSheet("color:#444; font-size:14px;")
-        self._table.setCellWidget(row, 8, dl_lbl)
+        self._table.setCellWidget(row, 7, dl_lbl)
 
-        # Col 9 — Start
-        start_btn = QPushButton("▶ Start")
-        start_btn.setObjectName("startBtn")
-        start_btn.setToolTip("Manually start downloading this stream now")
-        start_btn.clicked.connect(lambda _, u=url: self._manual_start(u))
-        self._table.setCellWidget(row, 9, start_btn)
+        # Col 8 — start/stop action
+        action_btn = QPushButton("▶ Start")
+        action_btn.setObjectName("startBtn")
+        action_btn.setToolTip("Manually start downloading this stream now")
+        action_btn.clicked.connect(lambda _, u=url: self._toggle_download(u))
+        self._table.setCellWidget(row, 8, action_btn)
 
-        # Col 10 — Stop
-        stop_btn = QPushButton("⏹ Stop")
-        stop_btn.setObjectName("stopBtn")
-        stop_btn.setEnabled(False)
-        stop_btn.setToolTip("Stop the current download for this stream")
-        stop_btn.clicked.connect(lambda _, u=url: self._stop_download(u))
-        self._table.setCellWidget(row, 10, stop_btn)
-
-        # Col 11 — Remove
+        # Col 9 — Remove
         rm_btn = QPushButton("Remove")
         rm_btn.setObjectName("removeBtn")
         rm_btn.setToolTip("Remove this stream from the list")
         rm_btn.clicked.connect(lambda _, u=url: self._remove_stream(u))
-        self._table.setCellWidget(row, 11, rm_btn)
+        self._table.setCellWidget(row, 9, rm_btn)
 
         for widget in (
-            thumb, site_lbl, status_lbl, dur, res_lbl, fps_lbl,
-            auto_cb, cb_wrap, dl_lbl, start_btn, stop_btn, rm_btn,
+            thumb, site_lbl, status_lbl, dur, info_lbl,
+            auto_cb, cb_wrap, dl_lbl, action_btn, rm_btn,
         ):
             self._set_stream_context_menu(widget, url)
 
@@ -4777,6 +4997,16 @@ class StreamDownloaderGUI(QMainWindow):
         self._update_download_info()
         self._log_msg(f"🚀 Started: {item.username}", "#4CAF50")
 
+    def _toggle_download(self, url: str):
+        worker = self.download_workers.get(url)
+        item = self.stream_items.get(url)
+        if item and (
+            item.download_active or bool(worker and worker.isRunning())
+        ):
+            self._stop_download(url)
+        else:
+            self._manual_start(url)
+
     def _clear_probe_cache(self, url: str):
         self.probe_cache.pop(url, None)
         self._probe_cache_generation[url] = self._probe_cache_generation.get(url, 0) + 1
@@ -4937,33 +5167,18 @@ class StreamDownloaderGUI(QMainWindow):
         ):
             self.probe_cache[url] = (res, fps or 30)
 
-        # Set the Res column (col 5)
-        res_lbl = self._table.cellWidget(item.row, 5)
-        if res_lbl:
-            if res:
-                res_lbl.setText(res)
-                res_lbl.setStyleSheet(
-                    "font-size:11px; color:#9df; font-family:'Courier New',monospace;"
-                )
+        info_lbl = self._table.cellWidget(item.row, 5)
+        if info_lbl:
+            display_resolution = res.replace("x", "×").replace("X", "×")
+            if res and fps > 0:
+                info = f"{display_resolution}@{fps}"
             else:
-                res_lbl.setText("n/a")
-                res_lbl.setStyleSheet(
-                    "font-size:11px; color:#555; font-family:'Courier New',monospace;"
-                )
-
-        # Set the FPS column (col 6)
-        fps_lbl = self._table.cellWidget(item.row, 6)
-        if fps_lbl:
-            if fps and fps > 0:
-                fps_lbl.setText(f"{fps}")
-                fps_lbl.setStyleSheet(
-                    "font-size:11px; color:#9df; font-family:'Courier New',monospace;"
-                )
-            else:
-                fps_lbl.setText("—")
-                fps_lbl.setStyleSheet(
-                    "font-size:11px; color:#555; font-family:'Courier New',monospace;"
-                )
+                info = display_resolution or "—"
+            info_lbl.setText(info)
+            info_lbl.setStyleSheet(
+                f"font-size:11px; color:{'#9df' if res else '#555'}; "
+                "font-family:'Courier New',monospace;"
+            )
 
         self._update_download_info()
 
@@ -5293,29 +5508,30 @@ class StreamDownloaderGUI(QMainWindow):
             return
         row = item.row
 
-        dl_lbl = self._table.cellWidget(row, 8)
+        dl_lbl = self._table.cellWidget(row, 7)
         if dl_lbl:
             dl_lbl.setText("●" if active else "—")
             dl_lbl.setStyleSheet(
                 f"color:{'#4fc' if active else '#444'}; font-size:{'16' if active else '14'}px;"
             )
 
-        for col, enabled in ((9, not active), (10, active)):
-            btn = self._table.cellWidget(row, col)
-            if btn:
-                btn.setEnabled(enabled)
+        action_btn = self._table.cellWidget(row, 8)
+        if action_btn:
+            action_btn.setText("⏹ Stop" if active else "▶ Start")
+            action_btn.setToolTip(
+                "Stop the current download for this stream"
+                if active
+                else "Manually start downloading this stream now"
+            )
+            action_btn.setObjectName("stopBtn" if active else "startBtn")
+            action_btn.style().unpolish(action_btn)
+            action_btn.style().polish(action_btn)
 
         if not active:
-            res_lbl = self._table.cellWidget(row, 5)
-            if res_lbl:
-                res_lbl.setText("—")
-                res_lbl.setStyleSheet(
-                    "font-size:11px; color:#555; font-family:'Courier New',monospace;"
-                )
-            fps_lbl = self._table.cellWidget(row, 6)  # FPS column
-            if fps_lbl:
-                fps_lbl.setText("—")
-                fps_lbl.setStyleSheet(
+            info_lbl = self._table.cellWidget(row, 5)
+            if info_lbl:
+                info_lbl.setText("—")
+                info_lbl.setStyleSheet(
                     "font-size:11px; color:#555; font-family:'Courier New',monospace;"
                 )
             item.resolution = ""
@@ -5351,6 +5567,14 @@ class StreamDownloaderGUI(QMainWindow):
 
     def _log_msg(self, message: str, color: str = "#ccc"):
         ts = datetime.now().strftime("%H:%M:%S")
+        severity = (
+            logging.ERROR
+            if color.lower() in {"#f44336", "#ff8a80"} or message.startswith("❌")
+            else logging.WARNING
+            if color.lower() in {"#ff9800", "#ffb74d"} or message.startswith("⚠")
+            else logging.INFO
+        )
+        _component_logger("activity").log(severity, message)
         self._log.append(f'<span style="color:{color};">[{ts}] {message}</span>')
         sb = self._log.verticalScrollBar()
         sb.setValue(sb.maximum())

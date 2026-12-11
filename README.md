@@ -76,11 +76,11 @@ Launch `stream_manager.py` (double-click on Windows, or run `python stream_manag
 On Windows, you can also use the launchers in the project folder:
 
 - Double-click `launch.bat` for normal use without a console window.
-- Double-click `launch_debug.bat` to keep a console open and see timestamped diagnostics for startup, status checks, previews, downloads, queue decisions, and settings errors. URL query strings are redacted in debug output.
+- Use **Settings → Debug Console** to enable detailed logging, filter and copy visible logs, or save the full session log. The debug launcher remains available for console-based troubleshooting.
 
 1. Open **Settings** to choose your download folder and configure browser cookies if needed.
 2. Paste a supported model URL, such as `https://chaturbate.com/username/`, and select **Add Stream**.
-3. Use **Start**/**Stop** to control recording, or enable **Auto** to record when the model goes live.
+3. Use the per-stream **Start**/**Stop** button to control recording, or enable **Auto** to record when the model goes live. The **INFO** column shows detected resolution and FPS, such as `1920×1080@30`.
 
 ## Supported URL Formats
 
@@ -101,6 +101,7 @@ Paste a model's profile URL into the **Add Stream** field. The `https://` prefix
 - **General:** download folders, low-disk-space fallback, auto-restart protection, and bandwidth limits.
 - **Browser & Cookies:** browser/profile, optional exported cookies file, and User-Agent.
 - **Recording:** maximum resolution and FPS, filename template, and optional file-size splitting.
+- **Debug Console:** optional detailed logging, live level-filtered output, copy/export, and clear-view controls. Clearing the viewer does not clear the session log.
 
 Settings are saved automatically. The default filename template is `{username} {date} {time}`; recordings are already organized into a folder for each model. Templates support `{site}`, `{username}`, `{date}`, `{time}`, `{resolution}`, and `{fps}`. Use forward slashes (`/`) to define folders from the selected output directory, for example `{site}/{username}/{username} {date} {time}`.
 

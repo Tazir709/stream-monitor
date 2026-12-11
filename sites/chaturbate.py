@@ -73,6 +73,12 @@ def check_status(url: str, context: SiteCheckContext, check_args: list[str]) -> 
             return SiteStatus("private", "🔒 Password protected")
         return None
 
+    if not any(arg.startswith("--impersonate") for arg in check_args):
+        check_args = [
+            *check_args,
+            "--impersonate",
+            _impersonation_browser(context.browser),
+        ]
     return run_ytdlp_status_check(url, context, check_args, handle_error)
 
 
@@ -123,7 +129,7 @@ def _curl_args(
 ) -> list[str]:
     return [
         curl_path,
-        "--http1.1",
+        "--http2",
         "--fail",
         "--silent",
         "--show-error",
@@ -139,6 +145,11 @@ def _curl_args(
         "--header",
         "Accept: */*",
     ]
+
+
+def _impersonation_browser(browser: Optional[str]) -> str:
+    target = (browser or "").split(":", 1)[0].strip().lower()
+    return target or "firefox"
 
 
 def _fetch_bytes(
@@ -163,6 +174,7 @@ def _extract_playlists(
     ytdlp_path: str,
     user_agent: Optional[str],
     cookie_args: list[str],
+    impersonate: str = "firefox",
     subprocess_kwargs: Optional[dict] = None,
 ) -> list[tuple[str, str]]:
     command = [
@@ -173,6 +185,8 @@ def _extract_playlists(
         "--get-url",
         "--format",
         "bestvideo+bestaudio/best",
+        "--impersonate",
+        impersonate,
     ]
     if user_agent:
         command.extend(["--user-agent", user_agent])
@@ -502,6 +516,7 @@ class ChaturbateSiteAdapter:
         curl_path: str = "curl",
         ffmpeg_path: str = "ffmpeg",
         user_agent: Optional[str] = None,
+        browser: Optional[str] = None,
         cookie_args: Optional[list[str]] = None,
         subprocess_kwargs: Optional[dict] = None,
     ) -> Optional[tuple[bytes, int, int]]:
@@ -512,6 +527,7 @@ class ChaturbateSiteAdapter:
                 ytdlp_path=ytdlp_path,
                 user_agent=user_agent,
                 cookie_args=cookie_args or [],
+                impersonate=_impersonation_browser(browser),
                 subprocess_kwargs=subprocess_kwargs,
             )
             video_url = next(
@@ -557,6 +573,11 @@ class ChaturbateSiteAdapter:
                 f"FFmpeg preview failed: returncode={result.returncode}, "
                 f"output_bytes={len(result.stdout)}, stderr={detail[:1200]!r}",
             )
+        except CurlHTTPError as exc:
+            if exc.status == 410:
+                debug_log("Chaturbate", "Preview unavailable: stream has ended (HTTP 410)")
+            else:
+                debug_exception("Chaturbate", "preview capture failed", exc)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             debug_exception("Chaturbate", "preview capture failed", exc)
         return None
@@ -571,6 +592,7 @@ class ChaturbateSiteAdapter:
         ffmpeg_path: str = "ffmpeg",
         ffprobe_path: str = "ffprobe",
         user_agent: Optional[str] = None,
+        browser: Optional[str] = None,
         cookie_args: Optional[list[str]] = None,
         on_resolution: Optional[Callable[[str, int], None]] = None,
         on_log: Optional[Callable[[str], None]] = None,
@@ -590,9 +612,18 @@ class ChaturbateSiteAdapter:
                 ytdlp_path=ytdlp_path,
                 user_agent=user_agent,
                 cookie_args=cookie_args or [],
+                impersonate=_impersonation_browser(browser),
                 subprocess_kwargs=subprocess_kwargs,
             )
             log("Found LL-HLS tracks: " + ", ".join(kind for kind, _ in entries))
+        except CurlHTTPError as exc:
+            if exc.status == 410:
+                log(f"Stream appears to have ended: {exc}")
+                return ChaturbateDownloadResult(
+                    "ended", "Stream ended before LL-HLS playlists could be resolved"
+                )
+            debug_exception("Chaturbate", "could not resolve LL-HLS playlists", exc)
+            return ChaturbateDownloadResult("error", str(exc))
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             debug_exception("Chaturbate", "could not resolve LL-HLS playlists", exc)
             return ChaturbateDownloadResult("error", str(exc))
@@ -671,6 +702,13 @@ class ChaturbateSiteAdapter:
             except StreamEnded as exc:
                 stream_ended = True
                 log(f"Stream appears to have ended: {exc}")
+            except CurlHTTPError as exc:
+                if exc.status == 410:
+                    stream_ended = True
+                    log(f"Stream appears to have ended: {exc}")
+                else:
+                    failure = str(exc)
+                    debug_exception("Chaturbate", "LL-HLS capture failed", exc)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 failure = str(exc)
                 debug_exception("Chaturbate", "LL-HLS capture failed", exc)
@@ -679,6 +717,10 @@ class ChaturbateSiteAdapter:
                 if stopped:
                     return ChaturbateDownloadResult(
                         "stopped", "Stopped before any media segments were downloaded"
+                    )
+                if stream_ended:
+                    return ChaturbateDownloadResult(
+                        "ended", "Stream ended before any media segments were downloaded"
                     )
                 message = failure or "No media segments were downloaded"
                 return ChaturbateDownloadResult("error", message)
