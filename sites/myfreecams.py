@@ -29,9 +29,14 @@ DEFAULT_USER_AGENT = (
     "Gecko/20100101 Firefox/159.0"
 )
 _STREAM_FORMAT_RE = re.compile(
-    r"Video:.*?(\d+)x(\d+)[^,]*,\s*([\d.]+)\s*fps",
+    r"Video:.*?,\s*(\d{2,5})x(\d{2,5})\b[^,]*,"
+    r"\s*(?:[\d.]+\s*kb/s,\s*)?([\d.]+)\s*fps",
     re.IGNORECASE,
 )
+_STREAM_INDEX_RE = re.compile(r"Stream #\d+:(\d+)(?:\[[^\]]+\])?:\s*Video:")
+_STREAM_MAPPING_RE = re.compile(r"Stream #\d+:(\d+)\s*->\s*#\d+:\d+")
+_HLS_ATTRIBUTE_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
+_STREAM_PREFIX_BY_USER_ID: dict[str, str] = {}
 
 POLICY = SitePolicy(
     key="myfreecams.com",
@@ -58,6 +63,14 @@ class MyFreeCamsDownloadResult:
     output_file: Optional[str] = None
     resolution: str = ""
     fps: int = 0
+
+
+@dataclass(frozen=True)
+class MyFreeCamsPlaylistSelection:
+    master_url: str
+    video_url: str
+    audio_url: Optional[str]
+    program_id: int
 
 
 class MyFreeCamsAPIError(RuntimeError):
@@ -140,12 +153,19 @@ def _model_session(user: dict) -> Optional[dict]:
     )
 
 
-def build_master_url(user_id: str, server_id: str, phase: str) -> str:
+def build_master_url(
+    user_id: str,
+    server_id: str,
+    phase: str,
+    stream_prefix: str = "1",
+) -> str:
     """Construct the edge LL-HLS master playlist URL."""
-    stream_name = f"mfc_{phase}1{user_id}.f4v_cmaf"
+    phase_part = f"{phase.rstrip('_')}_" if phase else ""
+    stream_name = f"mfc_{phase_part}{stream_prefix}{user_id}.f4v_cmaf"
+
     return (
         "https://edgevideo.myfreecams.com/llhls/NxServer/"
-        f"{server_id}/ngrp:{stream_name}/playlist_sfm4s.m3u8"
+        f"{server_id}/ngrp:{stream_name}/playlist_cmaf.m3u8"
     )
 
 
@@ -160,24 +180,33 @@ def resolution_limit_dimensions(max_resolution: str) -> tuple[int, int]:
     return width, height
 
 
-def pick_highest_quality(
+def _parse_hls_attributes(line: str) -> dict[str, str]:
+    attributes = {}
+    for match in _HLS_ATTRIBUTE_RE.finditer(line.partition(":")[2]):
+        key, value = match.groups()
+        attributes[key] = value.strip('"')
+    return attributes
+
+
+def _select_master_variant(
     master_text: str,
     master_url: str,
     max_resolution: str = "3840x2160",
-) -> str:
-    """Pick the highest-bandwidth variant at the best resolution under the cap."""
+) -> MyFreeCamsPlaylistSelection:
+    """Select the best master variant under the cap and resolve its renditions."""
     max_width, max_height = resolution_limit_dimensions(max_resolution)
-    variants = []
     lines = master_text.splitlines()
+    media_groups = [
+        _parse_hls_attributes(line)
+        for line in lines
+        if line.startswith("#EXT-X-MEDIA:")
+    ]
+    variants = []
+    program_id = 0
     for index, line in enumerate(lines):
         if not line.startswith("#EXT-X-STREAM-INF:"):
             continue
-        resolution_match = re.search(r"(?:^|,)RESOLUTION=(\d+)x(\d+)(?:,|$)", line)
-        bandwidth_match = re.search(r"BANDWIDTH=(\d+)", line)
-        if not resolution_match:
-            continue
-        width, height = (int(value) for value in resolution_match.groups())
-        bandwidth = int(bandwidth_match.group(1)) if bandwidth_match else 0
+        attributes = _parse_hls_attributes(line)
         uri = next(
             (
                 following.strip()
@@ -186,15 +215,70 @@ def pick_highest_quality(
             ),
             "",
         )
-        if uri and width <= max_width and height <= max_height:
-            variants.append((height, width, bandwidth, uri))
+        resolution = re.fullmatch(r"(\d+)x(\d+)", attributes.get("RESOLUTION", ""))
+        if uri and resolution:
+            width, height = (int(value) for value in resolution.groups())
+            bandwidth = int(attributes.get("BANDWIDTH", "0"))
+            if width <= max_width and height <= max_height:
+                variants.append(
+                    (
+                        height,
+                        width,
+                        bandwidth,
+                        program_id,
+                        uri,
+                        attributes.get("AUDIO"),
+                    )
+                )
+        program_id += 1
     if not variants:
         raise MyFreeCamsAPIError(
             "MyFreeCams master playlist has no variants within "
             f"the {max_resolution} resolution limit"
         )
-    uri = max(variants, key=lambda variant: variant[:3])[3]
-    return urljoin(master_url, uri)
+    selected_variant = max(variants, key=lambda variant: variant[:3])
+    program_id, video_uri, audio_group = selected_variant[3:]
+    audio_uri = None
+    if audio_group:
+        audio_group_members = [
+            media
+            for media in media_groups
+            if media.get("TYPE") == "AUDIO"
+            and media.get("GROUP-ID") == audio_group
+        ]
+        if not audio_group_members:
+            raise MyFreeCamsAPIError(
+                f"MyFreeCams master playlist references missing audio group {audio_group!r}"
+            )
+        audio_candidates = [
+            media for media in audio_group_members if media.get("URI")
+        ]
+        if audio_candidates:
+            selected_audio = next(
+                (
+                    media
+                    for media in audio_candidates
+                    if media.get("DEFAULT", "").upper() == "YES"
+                ),
+                audio_candidates[0],
+            )
+            audio_uri = selected_audio["URI"]
+
+    return MyFreeCamsPlaylistSelection(
+        master_url=master_url,
+        video_url=urljoin(master_url, video_uri),
+        audio_url=urljoin(master_url, audio_uri) if audio_uri else None,
+        program_id=program_id,
+    )
+
+
+def pick_highest_quality(
+    master_text: str,
+    master_url: str,
+    max_resolution: str = "3840x2160",
+) -> str:
+    """Return the selected video's absolute playlist URL."""
+    return _select_master_variant(master_text, master_url, max_resolution).video_url
 
 
 def check_status(
@@ -259,7 +343,7 @@ class MyFreeCamsSiteAdapter:
         url: str,
         user_agent: Optional[str],
         max_resolution: str = "3840x2160",
-    ) -> str:
+    ) -> MyFreeCamsPlaylistSelection:
         username = username_from_url(url)
         if not username:
             raise ValueError("A MyFreeCams model username is required")
@@ -300,16 +384,64 @@ class MyFreeCamsSiteAdapter:
             )
 
         phase = phase or ""
-        master_url = build_master_url(user_id, server_match.group(1), phase)
-        response = requests.get(
-            master_url,
-            headers=_request_headers(user_agent),
-            timeout=20,
+
+        debug_log("MyFreeCams", f"user_id={user_id!r}")
+        debug_log("MyFreeCams", f"server_name={server_name!r}")
+        debug_log("MyFreeCams", f"phase={phase!r}")
+        preferred_prefix = _STREAM_PREFIX_BY_USER_ID.get(user_id, "1")
+        alternate_prefix = "10" if preferred_prefix == "1" else "1"
+        response: Optional[requests.Response] = None
+        master_url = ""
+        for index, stream_prefix in enumerate(
+            (preferred_prefix, alternate_prefix)
+        ):
+            master_url = build_master_url(
+                user_id, server_match.group(1), phase, stream_prefix
+            )
+            debug_log("MyFreeCams", f"requesting master playlist: {master_url}")
+            response = requests.get(
+                master_url,
+                headers=_request_headers(user_agent),
+                timeout=20,
+            )
+            try:
+                response.raise_for_status()
+            except requests.HTTPError:
+                if response.status_code != 403 or index != 0:
+                    raise
+                debug_log(
+                    "MyFreeCams",
+                    f"stream prefix {stream_prefix!r} returned 403; retrying "
+                    f"with {alternate_prefix!r}",
+                )
+                continue
+            if not response.text.lstrip().startswith("#EXTM3U"):
+                raise MyFreeCamsAPIError(
+                    "MyFreeCams response is not an HLS playlist"
+                )
+            _STREAM_PREFIX_BY_USER_ID[user_id] = stream_prefix
+            break
+        if response is None:
+            raise MyFreeCamsAPIError("MyFreeCams master playlist request failed")
+        resolved_master_url = getattr(response, "url", None) or master_url
+        return _select_master_variant(
+            response.text, resolved_master_url, max_resolution
         )
-        response.raise_for_status()
-        if not response.text.lstrip().startswith("#EXTM3U"):
-            raise MyFreeCamsAPIError("MyFreeCams response is not an HLS playlist")
-        return pick_highest_quality(response.text, master_url, max_resolution)
+
+    @classmethod
+    def _log_live_preview_failure(
+        cls,
+        url: str,
+        user_agent: Optional[str],
+    ) -> None:
+        status = cls().check(url, user_agent)
+        if status.value == "online":
+            username = username_from_url(url)
+            debug_log(
+                "MyFreeCams",
+                f"{username}: live but no video preview captured; "
+                "check the stream directly in your browser",
+            )
 
     @classmethod
     def preview_data(
@@ -320,7 +452,7 @@ class MyFreeCamsSiteAdapter:
         subprocess_kwargs: Optional[dict] = None,
         max_resolution: str = "3840x2160",
     ) -> Optional[tuple[bytes, int, int]]:
-        playlist_url = cls._live_playlist(url, user_agent, max_resolution)
+        playlist = cls._live_playlist(url, user_agent, max_resolution)
         effective_user_agent = user_agent or DEFAULT_USER_AGENT
         ffmpeg_headers = (
             f"User-Agent: {effective_user_agent}\r\n"
@@ -328,30 +460,37 @@ class MyFreeCamsSiteAdapter:
             "Origin: https://www.myfreecams.com\r\n"
         )
         width, height = 320, 180
-        result = subprocess.run(
-            [
-                ffmpeg_path,
-                "-hide_banner",
-                "-loglevel", "error",
-                "-user_agent", effective_user_agent,
-                "-headers", ffmpeg_headers,
-                "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
-                "-extension_picky", "0",
-                "-allowed_extensions", "ALL",
-                "-i", playlist_url,
-                "-frames:v", "1",
-                "-vf", (
-                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
-                ),
-                "-f", "rawvideo",
-                "-pix_fmt", "rgb24",
-                "pipe:1",
-            ],
-            capture_output=True,
-            timeout=15,
-            **(subprocess_kwargs or {}),
-        )
+        try:
+            result = subprocess.run(
+                [
+                    ffmpeg_path,
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-user_agent", effective_user_agent,
+                    "-headers", ffmpeg_headers,
+                    "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+                    "-extension_picky", "0",
+                    "-allowed_extensions", "ALL",
+                    "-i", playlist.master_url,
+                    "-map", f"0:p:{playlist.program_id}",
+                    "-an",
+                    "-frames:v", "1",
+                    "-vf", (
+                        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+                    ),
+                    "-f", "rawvideo",
+                    "-pix_fmt", "rgb24",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=15,
+                **(subprocess_kwargs or {}),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            debug_exception("MyFreeCams", "FFmpeg preview failed", exc)
+            cls._log_live_preview_failure(url, user_agent)
+            return None
         expected = width * height * 3
         if result.returncode == 0 and len(result.stdout) >= expected:
             return result.stdout[:expected], width, height
@@ -371,6 +510,7 @@ class MyFreeCamsSiteAdapter:
         if stderr:
             debug_log("MyFreeCams", f"FFmpeg preview stderr: {stderr[:2000]}")
 
+        cls._log_live_preview_failure(url, user_agent)
         return None
 
     def download(
@@ -391,7 +531,7 @@ class MyFreeCamsSiteAdapter:
                 "MyFreeCams",
                 f"requesting live playlist for {username_from_url(stream_url)}",
             )
-            playlist_url = self._live_playlist(
+            playlist = self._live_playlist(
                 stream_url, user_agent, max_resolution
             )
         except (requests.RequestException, MyFreeCamsAPIError, RuntimeError, ValueError) as exc:
@@ -417,7 +557,8 @@ class MyFreeCamsSiteAdapter:
             "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
             "-allowed_extensions", "ALL",
             "-extension_picky", "0",
-            "-i", playlist_url,
+            "-i", playlist.master_url,
+            "-map", f"0:p:{playlist.program_id}",
         ]
         if max_duration_seconds > 0:
             command.extend(["-t", str(max_duration_seconds)])
@@ -458,6 +599,8 @@ class MyFreeCamsSiteAdapter:
         reader.start()
         reader_finished = False
         detected_format: Optional[tuple[str, int]] = None
+        input_video_formats: dict[int, tuple[str, int]] = {}
+        mapped_input_streams: set[int] = set()
         duration_limit_reached = False
         while process.poll() is None or not reader_finished:
             elapsed = time.monotonic() - started_at
@@ -486,13 +629,32 @@ class MyFreeCamsSiteAdapter:
                 reader_finished = True
             elif line:
                 match = _STREAM_FORMAT_RE.search(line)
-
+                mapping_match = _STREAM_MAPPING_RE.search(line)
                 if match:
                     stream_format = (
                         f"{match.group(1)}x{match.group(2)}",
                         round(float(match.group(3))),
                     )
-                    if stream_format != detected_format:
+                    source_match = _STREAM_INDEX_RE.search(line)
+                    if source_match:
+                        source_stream = int(source_match.group(1))
+                        input_video_formats[source_stream] = stream_format
+                        should_report = (
+                            source_stream in mapped_input_streams
+                            or not mapped_input_streams
+                        )
+                    else:
+                        should_report = True
+                    if should_report and stream_format != detected_format:
+                        detected_format = stream_format
+                        if on_resolution:
+                            on_resolution(*stream_format)
+
+                if mapping_match:
+                    source_stream = int(mapping_match.group(1))
+                    mapped_input_streams.add(source_stream)
+                    stream_format = input_video_formats.get(source_stream)
+                    if stream_format and stream_format != detected_format:
                         detected_format = stream_format
                         if on_resolution:
                             on_resolution(*stream_format)
@@ -528,7 +690,7 @@ class MyFreeCamsSiteAdapter:
                 )
 
                 # Preserve the stream information used for resolution detection.
-                if is_diagnostic or match:
+                if is_diagnostic or match or mapping_match:
                     # Avoid filling the log with repeated identical messages.
                     if line not in log_lines:
                         log_lines.append(line)

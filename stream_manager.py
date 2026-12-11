@@ -99,6 +99,7 @@ try:
     from sites.stripchat import (
         StripchatSiteAdapter,
         FFMPEG_HAS_NATIVE_H264_DECODER,
+        extract_username_from_url as stripchat_username_from_url,
     )
 except ImportError:  # pragma: no cover - used when the helper module is unavailable
     StripchatSiteAdapter = None
@@ -764,6 +765,8 @@ def extract_site(url: str) -> str:
 
 def extract_stream_username(url: str) -> str:
     """Extract the site-specific model name used for labels and output paths."""
+    if STRIPCHAT_ADAPTER and STRIPCHAT_ADAPTER.matches(url):
+        return stripchat_username_from_url(url)
     if XLOVECAM_ADAPTER.matches(url):
         return xlovecam_username_from_url(url)
     policy = get_site_policy(url)
@@ -2535,6 +2538,8 @@ class SiteCheckWorker(QThread):
                     return StreamStatus.PRIVATE, "🎫 Ticket show"
                 if "private" in message:
                     return StreamStatus.PRIVATE, "🔒 Private show"
+                if "p2pvoice" in message:
+                    return StreamStatus.PRIVATE, "💰 P2P voice"
                 if "p2p" in message:
                     return StreamStatus.PRIVATE, "💰 P2P show"
                 if "away" in message:

@@ -96,6 +96,10 @@ def display_name_for_url(url: str) -> str:
     if policy:
         return policy.display_name
     hostname = hostname_from_url(url)
+    if hostname == "vr.stripchat.com":
+        return "Stripchat VR"
+    if hostname == "stripchat.com" or hostname.endswith(".stripchat.com"):
+        return "Stripchat"
     label = hostname.split(".")[0] if hostname else ""
     return label.capitalize() if label else "Unknown"
 

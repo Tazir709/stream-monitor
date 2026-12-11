@@ -1,40 +1,5 @@
 # STRIPCHAT INTEGRATION MODULE
 
-# This module provides native Stripchat support for the Stream Monitor GUI.
-# It handles:
-#    • Stream status detection (public/private/ticket/offline)
-#    • HLS playlist parsing and resolution selection
-#    • Mouflon URL decryption (Stripchat's custom encryption)
-#    • Live stream downloading with segment reassembly
-#    • Preview frame extraction for thumbnails
-
-#  DESIGN PHILOSOPHY:
-
-#  All heavy lifting (downloading, remuxing) runs in QThreads to keep the
-#  GUI responsive. The module is designed to be imported by
-#  stream_manager.py and provides clean dataclass interfaces.
-
-#  PERFORMANCE NOTES:
-
-#  • SHA256 digests are cached per pdkey to avoid redundant hashing
-#  • Compiled regex patterns are reused across all operations
-#  • requests.Session is used for connection reuse
-#  • ffmpeg console windows are hidden on Windows (CREATE_NO_WINDOW)
-
-#  DEPENDENCIES:
-
-#  • Python 3.8+
-#  • requests (HTTP client)
-#  • PySide6 (QThread for GUI integration)
-#  • ffmpeg (must be in PATH for remuxing and preview extraction, must have native H.264 decoder for preview)
-
-#  USAGE IN STREAM_MANAGER:
-
-#  1. Status checking: extract_stripchat_data(username) → status dict
-#  2. Preview: get_preview_frame(url) → PreviewFrame with RGB image
-#  3. Download: StripchatDownloader(DownloadRequest) → QThread
-
-
 import base64
 import hashlib
 import re
@@ -169,6 +134,7 @@ STREAM_STATUS_PUBLIC = "public"
 STREAM_STATUS_GROUP_SHOW = "groupShow"
 STREAM_STATUS_PRIVATE = "private"
 STREAM_STATUS_P2P = "p2p"
+STREAM_STATUS_P2P_VOICE = "p2pVoice"
 STREAM_STATUS_AWAY = "away"
 STREAM_STATUS_IDLE = "idle"
 STREAM_STATUS_OFF = "off"
@@ -179,6 +145,7 @@ INACCESSIBLE_STATUSES = {
     STREAM_STATUS_GROUP_SHOW,
     STREAM_STATUS_PRIVATE,
     STREAM_STATUS_P2P,
+    STREAM_STATUS_P2P_VOICE,
     STREAM_STATUS_VIRTUAL_PRIVATE,
 }
 
@@ -191,9 +158,28 @@ def get_user_agent_headers(user_agent: Optional[str] = None):
         request_page_headers["User-Agent"] = user_agent
     return request_headers, request_page_headers
 
+def extract_username_from_url(url: str) -> str:
+    """Extract the model username from a Stripchat URL (standard or VR)."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(url)
+    path_parts = [p for p in parts.path.split("/") if p]
+
+    # Standard: stripchat.com/{username}
+    # VR:       vr.stripchat.com/cam/{username}
+    if "cam" in path_parts:
+        idx = path_parts.index("cam")
+        if idx + 1 < len(path_parts):
+            return path_parts[idx + 1]
+    if path_parts:
+        return path_parts[-1]
+
+    # Fallback for hash-style URLs
+    if parts.fragment:
+        return parts.fragment.lstrip("#").strip("/")
+    return ""
+
 @dataclass
 class StreamInfo:
-    """Information about a Stripchat stream for use by the downloader."""
     url: str
     username: str
     model_id: int
@@ -205,6 +191,7 @@ class StreamInfo:
     height: int
     fps: Optional[float]
     pdkey: str
+    is_vr: bool = False  # <-- new
 
 @dataclass
 class PreviewFrame:
@@ -313,6 +300,7 @@ class StripchatDownloader(QThread):
                     STREAM_STATUS_GROUP_SHOW: "Ticket/Group show - requires purchase",
                     STREAM_STATUS_PRIVATE: "Private show - not accessible",
                     STREAM_STATUS_P2P: "P2P show - requires payment",
+                    STREAM_STATUS_P2P_VOICE: "P2P voice - requires payment",
                     STREAM_STATUS_VIRTUAL_PRIVATE: "Virtual private show - not accessible",
                 }.get(info.status, f"Stream status: {info.status}")
                 self.error_signal.emit(f"Stream not accessible: {status_msg}")
@@ -583,13 +571,13 @@ class StripchatDownloader(QThread):
 #  Core Functions
 # ─────────────────────────────────────────────
 
+# In extract_preloaded_state -- REVERT the VR-page fetch
 def extract_preloaded_state(username: str, user_agent: Optional[str] = None) -> dict:
     """Fetch and return the full PRELOADED_STATE object from a model page."""
     _, page_headers = get_user_agent_headers(user_agent)
-    url = f"https://stripchat.com/{username}"
+    url = f"https://stripchat.com/{username}"   # always standard page
     response = requests.get(url, headers=page_headers, timeout=8)
     response.raise_for_status()
-
     match = re.search(
         r'<script\b[^>]*>\s*window\.__PRELOADED_STATE__\s*=\s*({.*?})\s*</script>',
         response.text,
@@ -600,15 +588,14 @@ def extract_preloaded_state(username: str, user_agent: Optional[str] = None) -> 
     return json.loads(match.group(1))
 
 
-def extract_stripchat_data(username: str, user_agent: Optional[str] = None) -> dict:
-    """
-    Extract model ID, stream status, and HLS master playlist from Stripchat.
-    Returns a dict with modelId, isLive, status, and hlsPlaylist.
-    """
+def extract_stripchat_data(
+    username: str,
+    user_agent: Optional[str] = None,
+    vr: bool = False,
+) -> dict:
     data = extract_preloaded_state(username, user_agent=user_agent)
     if not isinstance(data, dict):
         raise RuntimeError(f"Invalid PRELOADED_STATE: expected dict, got {type(data).__name__}")
-    
 
     view_cam = data.get("viewCam")
 
@@ -630,6 +617,11 @@ def extract_stripchat_data(username: str, user_agent: Optional[str] = None) -> d
     model_id = model.get("id")
     if not model_id:
         raise RuntimeError("Model ID not found in PRELOADED_STATE")
+
+    # VR availability check — fail loudly rather than silently serve the
+    # standard stream when the user explicitly requested VR.
+    if vr and not model.get("isVr"):
+        raise RuntimeError(f"{username} is not broadcasting VR")
 
     # Get the stream status from the model
     status = model.get("status", STREAM_STATUS_OFF)
@@ -672,8 +664,17 @@ def extract_stripchat_data(username: str, user_agent: Optional[str] = None) -> d
     if not hls_host.startswith("edge-hls."):
         hls_host = f"edge-hls.{hls_host}"
 
+    # Build the stream name: {id} for standard, {id}_vr for VR.
+    stream_name = f"{model_id}_vr" if vr else str(model_id)
+
+    # VR streams advertise a single "source" variant under {name}.m3u8,
+    # not the {name}_auto.m3u8 quality ladder the standard streams use.
+    # Fetching _auto for VR returns a scaled-down variant (1440p) because
+    # the target_height cap filters out the higher tiers. The direct
+    # master gives the source resolution (3840x2000 for 2000p VR).
+    suffix = "" if vr else "_auto"
     hls_playlist = (
-        f"https://{hls_host}/hls/{model_id}/master/{model_id}_auto.m3u8"
+        f"https://{hls_host}/hls/{stream_name}/master/{stream_name}{suffix}.m3u8"
     )
 
     return {
@@ -682,17 +683,24 @@ def extract_stripchat_data(username: str, user_agent: Optional[str] = None) -> d
         "isAccessible": is_accessible,
         "status": status,
         "hlsPlaylist": hls_playlist,
+        "isVr": bool(model.get("isVr")),
     }
 
 
-def get_stream_info(stream_url: str, target_height: int = 1080, user_agent: Optional[str] = None) -> StreamInfo:
+def get_stream_info(
+    stream_url: str,
+    target_height: int = 1080,
+    user_agent: Optional[str] = None,
+) -> StreamInfo:
     """
     Get all stream information needed for downloading a Stripchat stream.
     Returns a StreamInfo dataclass with URL, resolution, keys, etc.
     """
     _, page_headers = get_user_agent_headers(user_agent)
-    username = stream_url.rstrip("/").split("/")[-1]
-    data = extract_stripchat_data(username, user_agent=user_agent)
+    host = hostname_from_url(stream_url)
+    is_vr = host == "vr.stripchat.com"
+    username = extract_username_from_url(stream_url)
+    data = extract_stripchat_data(username, user_agent=user_agent, vr=is_vr)
 
     # Get status and accessibility
     status = data.get("status", STREAM_STATUS_OFF)
@@ -706,6 +714,8 @@ def get_stream_info(stream_url: str, target_height: int = 1080, user_agent: Opti
             raise RuntimeError(f"{username} is in a private show - not accessible")
         elif status == STREAM_STATUS_P2P:
             raise RuntimeError(f"{username} is in a P2P show - requires payment")
+        elif status == STREAM_STATUS_P2P_VOICE:
+            raise RuntimeError(f"{username} is in a P2P voice show - requires payment")
         elif status == STREAM_STATUS_VIRTUAL_PRIVATE:
             raise RuntimeError(f"{username} is in a virtual private show - not accessible")
         elif status == STREAM_STATUS_AWAY:
@@ -779,10 +789,20 @@ def get_stream_info(stream_url: str, target_height: int = 1080, user_agent: Opti
 
     # Select best variant at or below target height
     suitable = [v for v in variants if v["height"] <= target_height]
-    if suitable:
+    if is_vr:
+    # VR streams start at 1440p and go up. Never cap — always take the highest.
+        selected = max(variants, key=lambda v: v["height"])
+    elif suitable:
         selected = max(suitable, key=lambda v: v["height"])
     else:
         selected = min(variants, key=lambda v: v["height"])
+
+    print(f"VR detected: {is_vr}")
+    print(f"Master URL: {master_url}")
+    print("Parsed variants:")
+
+    for v in variants:
+        print(f"  {v['width']}x{v['height']} @ {v['fps']} FPS")
 
     # Add low-latency parameters and pkey
     parsed = urlsplit(selected["url"])
@@ -811,6 +831,7 @@ def get_stream_info(stream_url: str, target_height: int = 1080, user_agent: Opti
         height=selected["height"],
         fps=selected.get("fps"),
         pdkey=pdkey,
+        is_vr=is_vr  # <-- new
     )
 
 
@@ -1014,7 +1035,7 @@ class StripchatSiteAdapter:
         return hostname == "stripchat.com" or hostname.endswith(".stripchat.com")
 
     def check(self, url: str, user_agent: Optional[str] = None) -> SiteStatus:
-        username = url.rstrip("/").split("/")[-1]
+        username = extract_username_from_url(url)
         data = extract_stripchat_data(username, user_agent=user_agent)
         status = data.get("status", STREAM_STATUS_OFF)
 
@@ -1032,6 +1053,7 @@ class StripchatSiteAdapter:
             STREAM_STATUS_GROUP_SHOW: ("private", "🎫 Ticket show"),
             STREAM_STATUS_PRIVATE: ("private", "🔒 Private show"),
             STREAM_STATUS_P2P: ("private", "💰 P2P show"),
+            STREAM_STATUS_P2P_VOICE: ("private", "💰 P2P voice"),
             STREAM_STATUS_VIRTUAL_PRIVATE: ("private", "🔒 Virtual private show"),
             STREAM_STATUS_AWAY: ("away", "🌙 Away"),
             STREAM_STATUS_IDLE: ("offline", "💤 Idle"),
@@ -1258,6 +1280,7 @@ if __name__ == "__main__":
                 "groupShow": "🎫 Ticket/Group show - requires purchase",
                 "private": "🔒 Private show - not accessible",
                 "p2p": "💰 P2P show - requires payment",
+                "p2pVoice": "💰 P2P voice - requires payment",
             }
             if info.status in status_explanations:
                 print(f"Note:           {status_explanations[info.status]}")

@@ -89,7 +89,7 @@ Paste a model's profile URL into the **Add Stream** field. The `https://` prefix
 | Site | Accepted URL format |
 |---|---|
 | Chaturbate | `chaturbate.com/username` |
-| Stripchat | `stripchat.com/username` |
+| Stripchat | `stripchat.com/username` or `vr.stripchat.com/cam/username` |
 | CamSoda | `camsoda.com/username` |
 | BongaCams | `bongacams.com/username` |
 | BongaCams RU4 | `ru4.bongocams.com/username` |
