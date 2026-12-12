@@ -99,7 +99,7 @@ Paste a model's profile URL into the **Add Stream** field. The `https://` prefix
 ## Settings at a glance
 
 - **General:** download folders, low-disk-space fallback, auto-restart protection, and bandwidth limits.
-- **Browser & Cookies:** browser/profile, optional exported cookies file, and User-Agent.
+- **Browser & Cookies:** browser/profile, optional exported cookies file, User-Agent, and an optional HTTP/2-enabled system curl path for Chaturbate.
 - **Recording:** maximum resolution and FPS, filename template, and optional file-size splitting.
 - **Debug Console:** optional detailed logging, live level-filtered output, copy/export, and clear-view controls. Clearing the viewer does not clear the session log.
 
@@ -113,6 +113,7 @@ File-size splitting can happen during recording (with brief gaps between segment
 - **BongaCams RU4 page access fails:** configure a browser under **Settings → Browser & Cookies**; RU4 requires browser cookies to read broadcaster pages.
 - **Chrome/Chromium cookie access fails on Windows:** export cookies from your browser with [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc), then select the exported file in Settings.
 - **FFmpeg not found:** verify `ffmpeg -version` works in a terminal and that FFmpeg is on `PATH`.
+- **Chaturbate HTTP/2 transport unavailable:** configure an HTTP/2-enabled `curl` executable under **Settings → Browser - Cookies → Chaturbate system curl**; leave the field blank to auto-detect `curl` on `PATH`.
 - **Previews are missing:** previews require FFmpeg. Stripchat previews also require an FFmpeg build with the native H.264 decoder.
 - **App does not open:** run `python stream_manager.py` from a terminal to see any startup errors.
 
