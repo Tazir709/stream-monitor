@@ -2,6 +2,8 @@
 
 A desktop GUI for monitoring and automatically recording live streams from multiple cam sites on Windows, macOS, and Linux.
 
+> **Chaturbate compatibility notice:** Chaturbate has tightened access restrictions over the past few days, which may cause some streams to fail to load or record. I'm currently investigating the issue. Chaturbate support may be unreliable until a fix is found. Other supported sites are unaffected.
+
 **Supported sites**
 
 - [chaturbate.com](https://chaturbate.com)
