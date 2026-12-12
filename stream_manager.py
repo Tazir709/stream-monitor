@@ -3608,7 +3608,7 @@ class SettingsDialog(QDialog):
         )
         self.chaturbate_curl_path_input.setToolTip(
             "Used for Chaturbate previews and downloads only when bundled curl_cffi "
-            "does not support HTTP/2. Leave blank to search PATH."
+            "does not support HTTP/2 or a TLS handshake fails. Leave blank to search PATH."
         )
         self.chaturbate_curl_browse_btn = QPushButton("Browse…")
         self.chaturbate_curl_browse_btn.clicked.connect(

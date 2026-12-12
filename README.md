@@ -113,7 +113,7 @@ File-size splitting can happen during recording (with brief gaps between segment
 - **BongaCams RU4 page access fails:** configure a browser under **Settings → Browser & Cookies**; RU4 requires browser cookies to read broadcaster pages.
 - **Chrome/Chromium cookie access fails on Windows:** export cookies from your browser with [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc), then select the exported file in Settings.
 - **FFmpeg not found:** verify `ffmpeg -version` works in a terminal and that FFmpeg is on `PATH`.
-- **Chaturbate HTTP/2 transport unavailable:** configure an HTTP/2-enabled `curl` executable under **Settings → Browser - Cookies → Chaturbate system curl**; leave the field blank to auto-detect `curl` on `PATH`.
+- **Chaturbate transport unavailable or TLS handshake fails:** configure an HTTP/2-enabled `curl` executable under **Settings → Browser - Cookies → Chaturbate system curl**. It is used if bundled `curl_cffi` lacks HTTP/2 or encounters a TLS handshake failure; leave the field blank to auto-detect `curl` on `PATH`.
 - **Previews are missing:** previews require FFmpeg. Stripchat previews also require an FFmpeg build with the native H.264 decoder.
 - **App does not open:** run `python stream_manager.py` from a terminal to see any startup errors.
 
