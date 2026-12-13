@@ -69,7 +69,7 @@ class SiteStatus:
 
 @dataclass
 class SiteCheckContext:
-    """Application services required by a site's yt-dlp status check."""
+    """Application services required by a site's status check."""
 
     ytdlp_path: str
     browser: str
@@ -108,6 +108,15 @@ def run_ytdlp_status_check(
         command.extend(context.cookie_args)
         command.extend(check_args)
         command.append(url)
+        try:
+            hostname = (urlsplit(url).hostname or "").lower().rstrip(".")
+        except ValueError:
+            hostname = ""
+        if hostname == "chaturbate.com" or hostname.endswith(".chaturbate.com"):
+            debug_log("status", f"yt-dlp executable: {context.ytdlp_path}")
+            debug_log("status", f"User-Agent configured: {bool(context.user_agent)}")
+            debug_log("status", f"Cookie arguments: {context.cookie_args!r}")
+            debug_log("status", f"Check arguments: {check_args!r}")
         result = subprocess.run(
             command,
             capture_output=True,

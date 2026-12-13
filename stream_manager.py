@@ -1144,6 +1144,7 @@ class SharedPreviewWorker(QThread):
                     user_agent=get_user_agent() or None,
                     browser=BROWSER,
                     cookie_args=get_cookie_args(),
+                    format_selector=get_download_format_selector(),
                     subprocess_kwargs=_subprocess_kwargs(),
                     system_curl_path=CHATURBATE_CURL_PATH,
                 )
@@ -1850,6 +1851,7 @@ class DownloadWorker(QThread):
             user_agent=get_user_agent() or None,
             browser=BROWSER,
             cookie_args=get_cookie_args(),
+            format_selector=get_download_format_selector(),
             on_resolution=report_resolution,
             on_log=wrapped_log,
             should_stop=lambda: self.manual_stop or self._chaturbate_stop,
@@ -1875,7 +1877,11 @@ class DownloadWorker(QThread):
             f"message={result.message!r}",
         )
         if result.status == "error":
-            self.log_signal.emit(self.username, f"❌ Chaturbate: {result.message}")
+            if not result.error_logged:
+                self.log_signal.emit(
+                    self.username,
+                    f"❌ Chaturbate: {result.message}",
+                )
         elif result.status == "success":
             self.log_signal.emit(self.username, "✓ Chaturbate recording completed")
             elapsed = int(time.time() - self._started_at)
@@ -2688,7 +2694,9 @@ class SiteCheckWorker(QThread):
         self._running = True
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
-        self._rate_limiter = RateLimiter(2.0)
+        self._rate_limiter = RateLimiter(
+            5.0 if site_key == "chaturbate.com" else 2.0
+        )
         self._lock = threading.Lock()
         self._tracked: dict[str, float] = {}
         self._check_intervals: dict[str, int] = {}
@@ -3607,8 +3615,9 @@ class SettingsDialog(QDialog):
             "Auto-detect an HTTP/2-enabled curl from PATH"
         )
         self.chaturbate_curl_path_input.setToolTip(
-            "Used for Chaturbate previews and downloads only when bundled curl_cffi "
-            "does not support HTTP/2 or a TLS handshake fails. Leave blank to search PATH."
+            "Fallback for Chaturbate previews and downloads if bundled curl_cffi "
+            "fails after retries. Bundled curl_cffi uses the selected browser's TLS "
+            "fingerprint. Leave blank to search PATH."
         )
         self.chaturbate_curl_browse_btn = QPushButton("Browse…")
         self.chaturbate_curl_browse_btn.clicked.connect(
