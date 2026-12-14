@@ -1,5 +1,6 @@
-"""Native MyFreeCams status, preview, and LL-HLS recording support."""
+"""Native MyFreeCams status, preview, and HLS recording support."""
 
+import json
 import os
 import queue
 import re
@@ -23,20 +24,28 @@ from .base import (
 
 
 API_BASE = "https://api-edge.myfreecams.com/usernameLookup/"
+SERVER_CONFIG_URL = "https://www.myfreecams.com/_js/serverconfig.js"
 REFERER = "https://www.myfreecams.com/"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) "
     "Gecko/20100101 Firefox/159.0"
 )
 _STREAM_FORMAT_RE = re.compile(
-    r"Video:.*?,\s*(\d{2,5})x(\d{2,5})\b[^,]*,"
-    r"\s*(?:[\d.]+\s*kb/s,\s*)?([\d.]+)\s*fps",
+    r"Video:.*?\b(\d{2,5})x(\d{2,5})\b.*?\b([\d.]+)\s*fps",
     re.IGNORECASE,
 )
 _STREAM_INDEX_RE = re.compile(r"Stream #\d+:(\d+)(?:\[[^\]]+\])?:\s*Video:")
 _STREAM_MAPPING_RE = re.compile(r"Stream #\d+:(\d+)\s*->\s*#\d+:\d+")
+_HLS_SEGMENT_REQUEST_RE = re.compile(
+    r"request:\s+GET\s+(\S+)\s+HTTP/[\d.]+",
+    re.IGNORECASE,
+)
+_HLS_SEGMENT_FAILURE_RE = re.compile(
+    r"Segment\s+(\d+)\s+of playlist\s+(\d+)"
+    r"\s+failed too many times,\s*skipping",
+    re.IGNORECASE,
+)
 _HLS_ATTRIBUTE_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
-_STREAM_PREFIX_BY_USER_ID: dict[str, str] = {}
 
 POLICY = SitePolicy(
     key="myfreecams.com",
@@ -153,20 +162,39 @@ def _model_session(user: dict) -> Optional[dict]:
     )
 
 
-def build_master_url(
-    user_id: str,
-    server_id: str,
-    phase: str,
-    stream_prefix: str = "1",
-) -> str:
-    """Construct the edge LL-HLS master playlist URL."""
-    phase_part = f"{phase.rstrip('_')}_" if phase else ""
-    stream_name = f"mfc_{phase_part}{stream_prefix}{user_id}.f4v_cmaf"
+def _first_value(objects: list[dict], *keys: str):
+    for obj in objects:
+        for key in keys:
+            value = obj.get(key)
+            if value not in (None, ""):
+                return value
+    return None
 
-    return (
-        "https://edgevideo.myfreecams.com/llhls/NxServer/"
-        f"{server_id}/ngrp:{stream_name}/playlist_cmaf.m3u8"
+
+def _get_server_config() -> dict:
+    response = requests.get(
+        SERVER_CONFIG_URL,
+        headers=_request_headers(None),
+        timeout=20,
     )
+    response.raise_for_status()
+
+    start = response.text.find("{")
+    if start < 0:
+        raise MyFreeCamsAPIError(
+            "MyFreeCams serverconfig.js contains no JSON object"
+        )
+    try:
+        config, _ = json.JSONDecoder().raw_decode(response.text[start:])
+    except ValueError as exc:
+        raise MyFreeCamsAPIError(
+            "MyFreeCams serverconfig.js contains invalid JSON"
+        ) from exc
+    if not isinstance(config, dict):
+        raise MyFreeCamsAPIError(
+            "MyFreeCams serverconfig.js has an invalid format"
+        )
+    return config
 
 
 def resolution_limit_dimensions(max_resolution: str) -> tuple[int, int]:
@@ -186,6 +214,17 @@ def _parse_hls_attributes(line: str) -> dict[str, str]:
         key, value = match.groups()
         attributes[key] = value.strip('"')
     return attributes
+
+
+def _is_hls_media_segment(url: str) -> bool:
+    try:
+        path = urlsplit(url).path.lower()
+    except ValueError:
+        return False
+    filename = path.rsplit("/", 1)[-1]
+    return path.endswith(
+        (".ts", ".m4s", ".m4v", ".mp4", ".m4a", ".aac", ".cmfv", ".cmfa")
+    ) and not filename.startswith(("init", "initialization"))
 
 
 def _select_master_variant(
@@ -314,7 +353,7 @@ def check_status(
 
 
 class MyFreeCamsSiteAdapter:
-    """Application-facing MyFreeCams API and LL-HLS operations."""
+    """Application-facing MyFreeCams API and HLS operations."""
 
     @staticmethod
     def matches(url: str) -> bool:
@@ -356,25 +395,28 @@ class MyFreeCamsSiteAdapter:
             raise RuntimeError(status.message or "MyFreeCams model is not public")
 
         user_id = str(user.get("id", ""))
-        server_name = str(model_session.get("server_name", ""))
-        phase = model_session.get("phase")
+        objects = [model_session, user]
+        camserv = _first_value(objects, "camserv", "videoserver", "host_id")
+        server_type = _first_value(
+            objects, "video_server_type", "server_type"
+        )
         user_id_valid = user_id.isdigit()
-        server_match = re.fullmatch(r"video(\d+)", server_name, re.IGNORECASE)
-        phase_valid = isinstance(phase, str)
-        if not user_id_valid or not server_match or not phase_valid:
+        camserv_valid = camserv not in (None, "")
+        server_type_valid = server_type not in (None, "")
+        if not user_id_valid or not camserv_valid or not server_type_valid:
             debug_log(
                 "MyFreeCams",
                 "live session validation failed: "
                 f"user_id={user_id!r} (valid={user_id_valid}), "
-                f"server_name={server_name!r} (valid={server_match is not None}), "
-                f"phase={phase!r} (valid={phase_valid})",
+                f"camserv={camserv!r} (valid={camserv_valid}), "
+                f"server_type={server_type!r} (valid={server_type_valid})",
             )
             invalid_fields = [
                 name
                 for name, valid in (
                     ("user_id", user_id_valid),
-                    ("server_name", server_match is not None),
-                    ("phase", phase_valid),
+                    ("camserv", camserv_valid),
+                    ("server_type", server_type_valid),
                 )
                 if not valid
             ]
@@ -383,46 +425,47 @@ class MyFreeCamsSiteAdapter:
                 f"({', '.join(invalid_fields)})"
             )
 
-        phase = phase or ""
-
         debug_log("MyFreeCams", f"user_id={user_id!r}")
-        debug_log("MyFreeCams", f"server_name={server_name!r}")
-        debug_log("MyFreeCams", f"phase={phase!r}")
-        preferred_prefix = _STREAM_PREFIX_BY_USER_ID.get(user_id, "1")
-        alternate_prefix = "10" if preferred_prefix == "1" else "1"
-        response: Optional[requests.Response] = None
-        master_url = ""
-        for index, stream_prefix in enumerate(
-            (preferred_prefix, alternate_prefix)
-        ):
-            master_url = build_master_url(
-                user_id, server_match.group(1), phase, stream_prefix
+        debug_log("MyFreeCams", f"camserv={camserv!r}")
+        server_type = str(server_type).lower()
+        server_key = str(camserv)
+        if server_type == "wzobs":
+            section = "wzobs_servers"
+            prefix = "a_"
+        elif server_type == "h5video":
+            section = "h5video_servers"
+            prefix = ""
+        else:
+            raise MyFreeCamsAPIError(
+                f"Unsupported MyFreeCams server type: {server_type}"
             )
-            debug_log("MyFreeCams", f"requesting master playlist: {master_url}")
-            response = requests.get(
-                master_url,
-                headers=_request_headers(user_agent),
-                timeout=20,
+
+        config = _get_server_config()
+        mapping = config.get(section)
+        hostname = mapping.get(server_key) if isinstance(mapping, dict) else None
+        if not hostname:
+            raise MyFreeCamsAPIError(
+                f"MyFreeCams serverconfig.js has no {section} mapping "
+                f"for camserv {server_key}"
             )
-            try:
-                response.raise_for_status()
-            except requests.HTTPError:
-                if response.status_code != 403 or index != 0:
-                    raise
-                debug_log(
-                    "MyFreeCams",
-                    f"stream prefix {stream_prefix!r} returned 403; retrying "
-                    f"with {alternate_prefix!r}",
-                )
-                continue
-            if not response.text.lstrip().startswith("#EXTM3U"):
-                raise MyFreeCamsAPIError(
-                    "MyFreeCams response is not an HLS playlist"
-                )
-            _STREAM_PREFIX_BY_USER_ID[user_id] = stream_prefix
-            break
-        if response is None:
-            raise MyFreeCamsAPIError("MyFreeCams master playlist request failed")
+
+        legacy_id = int(user_id) + 100000000
+        stream_name = f"mfc_{prefix}{legacy_id}"
+        master_url = (
+            f"https://{hostname}.myfreecams.com/NxServer/"
+            f"ngrp:{stream_name}.f4v_mobile/playlist.m3u8"
+        )
+        debug_log("MyFreeCams", f"requesting master playlist: {master_url}")
+        response = requests.get(
+            master_url,
+            headers=_request_headers(user_agent),
+            timeout=20,
+        )
+        response.raise_for_status()
+        if not response.text.lstrip().startswith("#EXTM3U"):
+            raise MyFreeCamsAPIError(
+                "MyFreeCams response is not an HLS playlist"
+            )
         resolved_master_url = getattr(response, "url", None) or master_url
         return _select_master_variant(
             response.text, resolved_master_url, max_resolution
@@ -535,7 +578,7 @@ class MyFreeCamsSiteAdapter:
                 stream_url, user_agent, max_resolution
             )
         except (requests.RequestException, MyFreeCamsAPIError, RuntimeError, ValueError) as exc:
-            debug_exception("MyFreeCams", "could not prepare LL-HLS playlist", exc)
+            debug_exception("MyFreeCams", "could not prepare HLS playlist", exc)
             return MyFreeCamsDownloadResult("error", str(exc))
 
         output_directory = os.path.dirname(os.path.abspath(output_file))
@@ -550,21 +593,21 @@ class MyFreeCamsSiteAdapter:
         command = [
             ffmpeg_path,
             "-hide_banner",
-            "-loglevel", "info",
+            "-loglevel", "debug",
             "-nostats",
             "-user_agent", effective_user_agent,
             "-headers", ffmpeg_headers,
             "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
             "-allowed_extensions", "ALL",
             "-extension_picky", "0",
-            "-i", playlist.master_url,
+            "-i", playlist.video_url,           
             "-map", f"0:p:{playlist.program_id}",
         ]
         if max_duration_seconds > 0:
             command.extend(["-t", str(max_duration_seconds)])
         command.extend(["-c", "copy", "-y", capture_file])
         if on_log:
-            on_log("Recording MyFreeCams LL-HLS stream with FFmpeg...")
+            on_log("Recording MyFreeCams HLS stream with FFmpeg...")
 
         try:
             process = subprocess.Popen(
@@ -587,6 +630,10 @@ class MyFreeCamsSiteAdapter:
         stopped = False
         log_lines: deque[str] = deque(maxlen=100)
         log_queue: queue.Queue[Optional[str]] = queue.Queue()
+        observed_segments: set[str] = set()
+        missed_segments: set[tuple[str, str]] = set()
+        segment_intervals: list[float] = []
+        last_segment_at: Optional[float] = None
 
         def drain_stderr() -> None:
             try:
@@ -628,6 +675,47 @@ class MyFreeCamsSiteAdapter:
             if line is None:
                 reader_finished = True
             elif line:
+                segment_request = _HLS_SEGMENT_REQUEST_RE.search(line)
+                if (
+                    segment_request
+                    and _is_hls_media_segment(segment_request.group(1))
+                ):
+                    segment_url = segment_request.group(1)
+                    if segment_url not in observed_segments:
+                        observed_segments.add(segment_url)
+                        segment_at = time.monotonic()
+                        interval = (
+                            segment_at - last_segment_at
+                            if last_segment_at is not None
+                            else None
+                        )
+                        if interval is not None:
+                            segment_intervals.append(interval)
+                        last_segment_at = segment_at
+                        debug_log(
+                            "MyFreeCams",
+                            f"segment observed: total={len(observed_segments)}, "
+                            f"interval={interval:.2f}s"
+                            if interval is not None
+                            else "segment observed: total=1, interval=n/a",
+                        )
+
+                segment_failure = _HLS_SEGMENT_FAILURE_RE.search(line)
+                if segment_failure:
+                    missed_segment = (
+                        segment_failure.group(2),
+                        segment_failure.group(1),
+                    )
+                    missed_segments.add(missed_segment)
+                    debug_log(
+                        "MyFreeCams",
+                        f"FFmpeg missed segment {missed_segment[1]} "
+                        f"of playlist {missed_segment[0]} "
+                        f"(unique missed={len(missed_segments)})",
+                    )
+
+                if "Video:" in line:
+                    debug_log("MyFreeCams", f"VIDEO FORMAT RAW: {line}")
                 match = _STREAM_FORMAT_RE.search(line)
                 mapping_match = _STREAM_MAPPING_RE.search(line)
                 if match:
@@ -703,10 +791,18 @@ class MyFreeCamsSiteAdapter:
         except OSError:
             capture_size = 0
         result_format = detected_format or ("", 0)
+        average_segment_interval = (
+            sum(segment_intervals) / len(segment_intervals)
+            if segment_intervals
+            else 0.0
+        )
         debug_log(
             "MyFreeCams",
             f"capture ended: ffmpeg_exit={process.returncode}, "
             f"elapsed={capture_elapsed:.1f}s, bytes={capture_size}, "
+            f"total_segments={len(observed_segments)}, "
+            f"segments_missed={len(missed_segments)}, "
+            f"avg_segment_interval={average_segment_interval:.2f}s, "
             f"stopped={stopped}, duration_limit={duration_limit_reached}",
         )
         if capture_size <= 0:
