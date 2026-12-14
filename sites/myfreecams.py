@@ -394,29 +394,29 @@ class MyFreeCamsSiteAdapter:
         if status.value != "online":
             raise RuntimeError(status.message or "MyFreeCams model is not public")
 
+        
         user_id = str(user.get("id", ""))
         objects = [model_session, user]
         camserv = _first_value(objects, "camserv", "videoserver", "host_id")
-        server_type = _first_value(
-            objects, "video_server_type", "server_type"
-        )
+
+        video_server_type = _first_value(objects, "video_server_type")
+        server_type = _first_value(objects, "server_type")
+
         user_id_valid = user_id.isdigit()
         camserv_valid = camserv not in (None, "")
-        server_type_valid = server_type not in (None, "")
-        if not user_id_valid or not camserv_valid or not server_type_valid:
+
+        if not user_id_valid or not camserv_valid:
             debug_log(
                 "MyFreeCams",
                 "live session validation failed: "
                 f"user_id={user_id!r} (valid={user_id_valid}), "
-                f"camserv={camserv!r} (valid={camserv_valid}), "
-                f"server_type={server_type!r} (valid={server_type_valid})",
+                f"camserv={camserv!r} (valid={camserv_valid})",
             )
             invalid_fields = [
                 name
                 for name, valid in (
                     ("user_id", user_id_valid),
                     ("camserv", camserv_valid),
-                    ("server_type", server_type_valid),
                 )
                 if not valid
             ]
@@ -427,26 +427,72 @@ class MyFreeCamsSiteAdapter:
 
         debug_log("MyFreeCams", f"user_id={user_id!r}")
         debug_log("MyFreeCams", f"camserv={camserv!r}")
-        server_type = str(server_type).lower()
+        debug_log("MyFreeCams", f"video_server_type={video_server_type!r}")
+        debug_log("MyFreeCams", f"server_type={server_type!r}")
+
         server_key = str(camserv)
-        if server_type == "wzobs":
-            section = "wzobs_servers"
-            prefix = "a_"
-        elif server_type == "h5video":
-            section = "h5video_servers"
-            prefix = ""
-        else:
-            raise MyFreeCamsAPIError(
-                f"Unsupported MyFreeCams server type: {server_type}"
-            )
+
+        supported_types = {
+            "wzobs": ("wzobs_servers", "a_"),
+            "h5video": ("h5video_servers", ""),
+        }
+
+        # Prefer an explicitly supported video_server_type, then server_type.
+        selected_type = None
+        for candidate in (video_server_type, server_type):
+            candidate = str(candidate or "").lower()
+            if candidate in supported_types:
+                selected_type = candidate
+                break
 
         config = _get_server_config()
-        mapping = config.get(section)
-        hostname = mapping.get(server_key) if isinstance(mapping, dict) else None
-        if not hostname:
-            raise MyFreeCamsAPIError(
-                f"MyFreeCams serverconfig.js has no {section} mapping "
-                f"for camserv {server_key}"
+
+        if selected_type:
+            section, prefix = supported_types[selected_type]
+            mapping = config.get(section)
+            hostname = (
+                mapping.get(server_key)
+                if isinstance(mapping, dict)
+                else None
+            )
+
+            if not hostname:
+                raise MyFreeCamsAPIError(
+                    f"MyFreeCams serverconfig.js has no {section} mapping "
+                    f"for camserv {server_key}"
+                )
+
+        else:
+            # Fall back to serverconfig.js when the API's server type
+            # is missing or generic (for example, "video").
+            matching_sections = [
+                (section, prefix)
+                for section, prefix in supported_types.values()
+                if isinstance(config.get(section), dict)
+                and server_key in config[section]
+            ]
+
+            if len(matching_sections) != 1:
+                if not matching_sections:
+                    reason = "no supported server mapping found"
+                else:
+                    reason = (
+                        "multiple supported server mappings found: "
+                        + ", ".join(section for section, _ in matching_sections)
+                    )
+
+                raise MyFreeCamsAPIError(
+                    f"Could not identify MyFreeCams server family for "
+                    f"camserv {server_key} (server_type={server_type!r}): "
+                    f"{reason}"
+                )
+
+            section, prefix = matching_sections[0]
+            hostname = config[section][server_key]
+
+            debug_log(
+                "MyFreeCams",
+                f"identified server family from serverconfig.js: {section}",
             )
 
         legacy_id = int(user_id) + 100000000
@@ -455,6 +501,7 @@ class MyFreeCamsSiteAdapter:
             f"https://{hostname}.myfreecams.com/NxServer/"
             f"ngrp:{stream_name}.f4v_mobile/playlist.m3u8"
         )
+
         debug_log("MyFreeCams", f"requesting master playlist: {master_url}")
         response = requests.get(
             master_url,
