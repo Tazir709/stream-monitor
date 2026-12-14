@@ -484,7 +484,7 @@ class MyFreeCamsSiteAdapter:
                     "pipe:1",
                 ],
                 capture_output=True,
-                timeout=15,
+                timeout=45,
                 **(subprocess_kwargs or {}),
             )
         except (OSError, subprocess.SubprocessError) as exc:
