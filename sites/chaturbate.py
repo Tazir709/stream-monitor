@@ -1238,7 +1238,9 @@ def _mux_tracks(
     ffmpeg_path: str,
     subprocess_kwargs: Optional[dict] = None,
 ) -> None:
-    command = [ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y"]
+    # The tracks rarely start at the same moment. Keep their original timestamps
+    # so FFmpeg doesn't reset each one to zero and play the audio early.
+    command = [ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y", "-copyts"]
     for track in tracks:
         command.extend(["-i", str(track.fragment_path)])
 
@@ -1260,7 +1262,11 @@ def _mux_tracks(
             "-map", f"{audio_index}:a:0",
             "-c", "copy",
         ])
-    command.extend(["-movflags", "+faststart", str(output)])
+    command.extend([
+        "-avoid_negative_ts", "make_zero",
+        "-movflags", "+faststart",
+        str(output),
+    ])
 
     try:
         result = subprocess.run(
@@ -1268,7 +1274,6 @@ def _mux_tracks(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
-            timeout=120,
             **(subprocess_kwargs or {}),
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1564,10 +1569,13 @@ class ChaturbateSiteAdapter:
 
         output = Path(output_file)
         output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(
-            prefix="chaturbate_capture_", dir=str(output.parent)
-        ) as temp_name:
-            temp_dir = Path(temp_name)
+        temp_dir = Path(
+            tempfile.mkdtemp(prefix="chaturbate_capture_", dir=str(output.parent))
+        )
+        # Only set once the raw tracks are no longer needed, so that a failed
+        # merge or an unexpected error never deletes the recording.
+        discard_capture = False
+        try:
             tracks = [
                 Track(kind, playlist, temp_dir / f"{kind}_fragments.mp4")
                 for kind, playlist in entries
@@ -1659,6 +1667,7 @@ class ChaturbateSiteAdapter:
                 debug_exception("Chaturbate", "LL-HLS capture failed", exc)
 
             if not any(track.segment_count for track in tracks):
+                discard_capture = True
                 if stopped:
                     return ChaturbateDownloadResult(
                         "stopped", "Stopped before any media segments were downloaded"
@@ -1682,9 +1691,15 @@ class ChaturbateSiteAdapter:
                     ffmpeg_path=ffmpeg_path,
                     subprocess_kwargs=subprocess_kwargs,
                 )
+                discard_capture = True
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 debug_exception("Chaturbate", "fragment muxing failed", exc)
-                return ChaturbateDownloadResult("error", str(exc))
+                return ChaturbateDownloadResult(
+                    "error", f"{exc}. Raw capture preserved at {temp_dir}"
+                )
+        finally:
+            if discard_capture:
+                shutil.rmtree(temp_dir, ignore_errors=True)
 
         if failure:
             return ChaturbateDownloadResult(
