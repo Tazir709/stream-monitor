@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
@@ -268,6 +270,9 @@ class ChaturbateHTTPTransport:
     http3_available: bool
     supports_impersonation: bool
     message: str
+    fallback_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
     @property
     def available(self) -> bool:
@@ -291,6 +296,11 @@ class StreamEnded(RuntimeError):
 
 _REQUEST_MAX_ATTEMPTS = 3
 _REQUEST_RETRY_BASE_DELAY = 1.0
+# The CDN limits the speed of each connection, and one connection can be too
+# slow for 1080p. Fetch a few segments at once so none expire before we get them.
+_MAX_PARALLEL_SEGMENTS = 4
+# An audio step longer than this many seconds means a segment is missing.
+_AUDIO_HOLE_SECONDS = 0.1
 
 
 def check_status(
@@ -632,19 +642,23 @@ def _switch_to_system_curl_after_curl_cffi_failure(
     error: Exception,
     on_transport_fallback: Optional[Callable[[str], None]],
 ) -> bool:
-    if transport.backend != "curl_cffi":
-        return False
-    fallback, _ = _resolve_system_curl_transport(
-        system_curl_path, subprocess_kwargs
-    )
-    if fallback is None:
-        return False
+    with transport.fallback_lock:
+        if transport.backend == "system_curl":
+            return True  # Another download already switched.
+        if transport.backend != "curl_cffi":
+            return False
+        fallback, _ = _resolve_system_curl_transport(
+            system_curl_path, subprocess_kwargs
+        )
+        if fallback is None:
+            return False
 
-    transport.backend = fallback.backend
-    transport.curl_path = fallback.curl_path
-    transport.http3_available = fallback.http3_available
-    transport.supports_impersonation = fallback.supports_impersonation
-    transport.message = fallback.message
+        transport.curl_path = fallback.curl_path
+        transport.http3_available = fallback.http3_available
+        transport.supports_impersonation = fallback.supports_impersonation
+        transport.message = fallback.message
+        # Last, because other downloads check it before using the rest.
+        transport.backend = fallback.backend
     message = (
         f"bundled curl_cffi request failed after retries "
         f"({_redact_urls(str(error))}); switching to system curl "
@@ -1208,13 +1222,16 @@ def _update_track(
         for segment in segments[:-initial_segments]:
             track.seen_segments.add(segment[0])
 
-    added_duration = 0.0
-    for segment_url, duration in segments:
-        if segment_url in track.seen_segments:
-            continue
-        size = _append_resource(
+    new_segments = {
+        url: duration for url, duration in segments
+        if url not in track.seen_segments
+    }
+    if not new_segments:
+        return 0.0
+
+    def fetch_segment(segment_url: str) -> bytes:
+        return _fetch_bytes(
             segment_url,
-            track.fragment_path,
             transport=transport,
             user_agent=user_agent,
             description=f"{track.kind} media segment",
@@ -1223,12 +1240,61 @@ def _update_track(
             system_curl_path=system_curl_path,
             on_transport_fallback=on_transport_fallback,
         )
-        track.seen_segments.add(segment_url)
-        track.segment_count += 1
-        track.bytes_written += size
-        track.duration_written += duration
-        added_duration += duration
+
+    added_duration = 0.0
+    with ThreadPoolExecutor(max_workers=_MAX_PARALLEL_SEGMENTS) as pool:
+        # map() returns the segments in playlist order, whichever finishes first.
+        for (segment_url, duration), data in zip(
+            new_segments.items(), pool.map(fetch_segment, new_segments)
+        ):
+            size = _append_chunks(
+                [data],
+                track.fragment_path,
+                description=f"{track.kind} media segment",
+            )
+            track.seen_segments.add(segment_url)
+            track.segment_count += 1
+            track.bytes_written += size
+            track.duration_written += duration
+            added_duration += duration
     return added_duration
+
+
+def _audio_has_holes(
+    path: Path,
+    *,
+    ffprobe_path: str,
+    subprocess_kwargs: Optional[dict] = None,
+) -> bool:
+    try:
+        result = subprocess.run(
+            [
+                ffprobe_path,
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "packet=pts_time",
+                "-of", "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            **(subprocess_kwargs or {}),
+        )
+        times = [
+            float(line.split(",")[0])
+            for line in result.stdout.splitlines()
+            if line and not line.startswith("N/A")
+        ]
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        debug_exception("Chaturbate", "could not check audio for holes", exc)
+        return True
+    if result.returncode != 0 or not times:
+        return True
+    return any(
+        not 0 <= later - earlier <= _AUDIO_HOLE_SECONDS
+        for earlier, later in zip(times, times[1:])
+    )
 
 
 def _mux_tracks(
@@ -1236,6 +1302,7 @@ def _mux_tracks(
     output: Path,
     *,
     ffmpeg_path: str,
+    ffprobe_path: str = "ffprobe",
     subprocess_kwargs: Optional[dict] = None,
 ) -> None:
     # The tracks rarely start at the same moment. Keep their original timestamps
@@ -1262,6 +1329,19 @@ def _mux_tracks(
             "-map", f"{audio_index}:a:0",
             "-c", "copy",
         ])
+        if _audio_has_holes(
+            tracks[audio_index].fragment_path,
+            ffprobe_path=ffprobe_path,
+            subprocess_kwargs=subprocess_kwargs,
+        ):
+            # Many players skip over holes and play the rest of the audio early.
+            # Fill them with silence, which means re-encoding the audio.
+            debug_log("Chaturbate", "Audio has holes; filling them with silence")
+            command.extend([
+                "-af", "aresample=async=1",
+                "-c:a", "aac",
+                "-b:a", "192k",
+            ])
     command.extend([
         "-avoid_negative_ts", "make_zero",
         "-movflags", "+faststart",
@@ -1580,6 +1660,18 @@ class ChaturbateSiteAdapter:
                 Track(kind, playlist, temp_dir / f"{kind}_fragments.mp4")
                 for kind, playlist in entries
             ]
+
+            def update_track(track: Track) -> float:
+                return _update_track(
+                    track,
+                    transport=transport,
+                    user_agent=user_agent,
+                    impersonate=_impersonation_browser(browser),
+                    subprocess_kwargs=subprocess_kwargs,
+                    system_curl_path=system_curl_path,
+                    on_transport_fallback=log,
+                )
+
             split_requested = False
             stream_ended = False
             stopped = False
@@ -1593,16 +1685,10 @@ class ChaturbateSiteAdapter:
                     if should_stop and should_stop():
                         stopped = True
                         break
-                    for track in tracks:
-                        _update_track(
-                            track,
-                            transport=transport,
-                            user_agent=user_agent,
-                            impersonate=_impersonation_browser(browser),
-                            subprocess_kwargs=subprocess_kwargs,
-                            system_curl_path=system_curl_path,
-                            on_transport_fallback=log,
-                        )
+                    update_started = time.monotonic()
+                    # Side by side, so a slow video doesn't delay the audio.
+                    with ThreadPoolExecutor(max_workers=len(tracks)) as pool:
+                        list(pool.map(update_track, tracks))
 
                     if should_stop and should_stop():
                         stopped = True
@@ -1644,7 +1730,9 @@ class ChaturbateSiteAdapter:
                         "Chaturbate",
                         f"captured {count} media segments, {total_bytes / 1024:.0f} KiB",
                     )
-                    time.sleep(0.8)
+                    time.sleep(
+                        max(0.0, 0.8 - (time.monotonic() - update_started))
+                    )
             except StreamEnded as exc:
                 stream_ended = True
                 log(f"Stream appears to have ended: {exc}")
@@ -1689,6 +1777,7 @@ class ChaturbateSiteAdapter:
                     tracks,
                     output,
                     ffmpeg_path=ffmpeg_path,
+                    ffprobe_path=ffprobe_path,
                     subprocess_kwargs=subprocess_kwargs,
                 )
                 discard_capture = True
