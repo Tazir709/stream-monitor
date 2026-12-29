@@ -647,8 +647,11 @@ class MyFreeCamsSiteAdapter:
             "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
             "-allowed_extensions", "ALL",
             "-extension_picky", "0",
-            "-i", playlist.video_url,           
-            "-map", f"0:p:{playlist.program_id}",
+            "-i", playlist.video_url,
+            # This is one variant's own playlist, so the variant's position in
+            # the master playlist (program_id) doesn't apply here.
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
         ]
         if max_duration_seconds > 0:
             command.extend(["-t", str(max_duration_seconds)])
