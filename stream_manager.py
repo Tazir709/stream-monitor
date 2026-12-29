@@ -92,6 +92,7 @@ from sites.myfreecams import username_from_url as myfreecams_username_from_url
 from sites.myfreecams import MyFreeCamsSiteAdapter
 from sites.chaturbate import (
     ChaturbateSiteAdapter,
+    recover_captures,
     resolve_chaturbate_transport,
 )
 from sites.camsoda import wait_for_request as wait_for_camsoda_request
@@ -973,6 +974,45 @@ class CookieProbeWorker(QThread):
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
         self.result_signal.emit(self.real_browser, accessible)
+
+
+class CaptureRecoveryWorker(QThread):
+    """Merges Chaturbate recordings left unmerged when the app last closed."""
+    log_signal = Signal(str)
+
+    def __init__(self, folders: list[str]):
+        super().__init__()
+        self._folders = folders
+        self._running = True
+
+    def stop(self):
+        self._running = False
+
+    @staticmethod
+    def _is_in_use(pid: int, started: float) -> bool:
+        """True if the app that started a capture is still running. A process
+        newer than the capture only reused its ID."""
+        try:
+            return psutil.Process(pid).create_time() <= started
+        except psutil.NoSuchProcess:
+            return False
+        except psutil.Error:
+            return True
+
+    def run(self):
+        for folder in self._folders:
+            try:
+                recover_captures(
+                    Path(folder),
+                    ffmpeg_path=FFMPEG_PATH,
+                    ffprobe_path=FFPROBE_PATH,
+                    is_in_use=self._is_in_use,
+                    on_log=self.log_signal.emit,
+                    should_stop=lambda: not self._running,
+                    subprocess_kwargs=_subprocess_kwargs(),
+                )
+            except Exception:
+                log_exception(f"Capture recovery failed in {folder}")
 
 
 # ─────────────────────────────────────────────
@@ -4340,6 +4380,13 @@ class StreamDownloaderGUI(QMainWindow):
             "#7ae8a6" if chaturbate_transport.available else "#ffb74d",
         )
 
+        self.recovery_worker = CaptureRecoveryWorker(
+            [folder for folder in (DOWNLOAD_OUTPUT, SECONDARY_DOWNLOAD_OUTPUT) if folder]
+        )
+        self.recovery_worker.setParent(self)
+        self.recovery_worker.log_signal.connect(self._log_msg)
+        self.recovery_worker.start()
+
         QApplication.instance().aboutToQuit.connect(self._shutdown_workers)
 
     # ── Persistence ─────────────────────────────
@@ -5702,6 +5749,9 @@ class StreamDownloaderGUI(QMainWindow):
 
         self.preview_worker.stop()
         self._wait_for_stop(self.preview_worker)
+
+        self.recovery_worker.stop()
+        self._wait_for_stop(self.recovery_worker)
         debug_log("lifecycle", "worker shutdown complete")
 
     def closeEvent(self, event: QEvent):
