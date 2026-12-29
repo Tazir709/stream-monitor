@@ -1345,17 +1345,25 @@ def _mux_tracks(
     command.extend([
         "-avoid_negative_ts", "make_zero",
         "-movflags", "+faststart",
-        str(output),
     ])
+    # Firefox gets the start delay of a track wrong, by many times over, unless
+    # the file and its tracks use the same timescale. 48000 is the audio's.
+    same_timescale = ["-video_track_timescale", "48000", "-movie_timescale", "48000"]
 
-    try:
-        result = subprocess.run(
-            command,
+    def run_ffmpeg(options: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [*command, *options, str(output)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
             **(subprocess_kwargs or {}),
         )
+
+    try:
+        result = run_ffmpeg(same_timescale)
+        if result.returncode != 0 and b"movie_timescale" in result.stderr:
+            debug_log("Chaturbate", "FFmpeg is too old for -movie_timescale")
+            result = run_ffmpeg([])
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"FFmpeg muxing failed: {exc}") from exc
     if result.returncode != 0:
