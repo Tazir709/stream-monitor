@@ -11,7 +11,8 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
@@ -31,11 +32,13 @@ from .base import (
 if TYPE_CHECKING:
     from curl_cffi import Curl, CurlHttpVersion, requests
     from curl_cffi.requests import Response as CurlResponse
+    from curl_cffi.requests import Session as CurlSession
 else:
     Curl = object
     CurlHttpVersion = object
     requests = object
     CurlResponse = object
+    CurlSession = object
 
 
 _PROJECT_VENV = Path(__file__).resolve().parents[1] / "Stream_Venv"
@@ -223,15 +226,34 @@ POLICY = SitePolicy(
 
 
 @dataclass
+class PendingSegment:
+    url: str
+    duration: float
+    # The link it was requested with, to tell an old link from a refused one.
+    playlist_url: str
+    download: Future[Optional[bytes]]
+    # Segments that expired before this one was listed.
+    missed_before: int = 0
+
+
+@dataclass
 class Track:
     kind: str
     playlist_url: str
     fragment_path: Path
+    # Paths, not full URLs: the session code in the URL changes when it expires.
     seen_segments: set[str] = field(default_factory=set)
     initialized: bool = False
     segment_count: int = 0
     bytes_written: int = 0
     duration_written: float = 0.0
+    last_sequence: Optional[int] = None
+    # Requested but not written yet, in playlist order.
+    pending: deque[PendingSegment] = field(default_factory=deque)
+    # Lost since the last segment written. Only a hole if another one follows.
+    skipped_segments: int = 0
+    missed_segments: int = 0
+    missed_duration: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -270,6 +292,8 @@ class ChaturbateHTTPTransport:
     http3_available: bool
     supports_impersonation: bool
     message: str
+    # Keeps connections open between requests while recording.
+    session: Optional[CurlSession] = field(default=None, repr=False, compare=False)
     fallback_lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False
     )
@@ -296,6 +320,10 @@ class StreamEnded(RuntimeError):
 
 _REQUEST_MAX_ATTEMPTS = 3
 _REQUEST_RETRY_BASE_DELAY = 1.0
+# A missing segment has usually expired, so don't fall behind waiting for it.
+_MISSING_SEGMENT_MAX_ATTEMPTS = 2
+# Finish the recording if no new segment arrives for this long.
+_NO_PROGRESS_SECONDS = 60
 # The CDN limits the speed of each connection, and one connection can be too
 # slow for 1080p. Fetch a few segments at once so none expire before we get them.
 _MAX_PARALLEL_SEGMENTS = 4
@@ -681,6 +709,7 @@ def _retry_chaturbate_request(
     description: str,
     transport_backend: Optional[str] = None,
     request_url: Optional[str] = None,
+    missing_max_attempts: int = _REQUEST_MAX_ATTEMPTS,
 ) -> _RetryResult:
     last_error: Optional[BaseException] = None
     for attempt in range(1, _REQUEST_MAX_ATTEMPTS + 1):
@@ -720,6 +749,8 @@ def _retry_chaturbate_request(
                 failure,
             )
             if not _is_retryable_http_status(exc.status):
+                raise
+            if exc.status in (404, 410) and attempt >= missing_max_attempts:
                 raise
             last_error = exc
         except _CURL_CFFI_REQUEST_EXCEPTION as exc:
@@ -798,6 +829,7 @@ def _request(
     impersonate: str,
     timeout: float = 20,
     stream: bool = False,
+    session: Optional[CurlSession] = None,
 ) -> CurlResponse:
     if not CURL_CFFI_HTTP2_AVAILABLE or requests is None:
         raise RuntimeError("Bundled curl_cffi HTTP/2 transport is unavailable")
@@ -813,7 +845,7 @@ def _request(
         f"Requesting {description} via bundled curl_cffi "
         f"impersonating {browser_fingerprint}",
     )
-    response = requests.get(
+    response = (session or requests).get(
         url,
         headers=headers,
         allow_redirects=True,
@@ -848,6 +880,7 @@ def _fetch_bytes(
     subprocess_kwargs: Optional[dict] = None,
     system_curl_path: Optional[str] = None,
     on_transport_fallback: Optional[Callable[[str], None]] = None,
+    missing_max_attempts: int = _REQUEST_MAX_ATTEMPTS,
 ) -> bytes:
     if transport.backend == "system_curl":
         def fetch_system_curl() -> bytes:
@@ -894,6 +927,7 @@ def _fetch_bytes(
             description=description,
             transport_backend=transport.backend,
             request_url=url,
+            missing_max_attempts=missing_max_attempts,
         )
     if not transport.available:
         raise RuntimeError(transport.message)
@@ -904,6 +938,7 @@ def _fetch_bytes(
             user_agent=user_agent,
             description=description,
             impersonate=impersonate,
+            session=transport.session,
         )
         try:
             return response.content
@@ -916,6 +951,7 @@ def _fetch_bytes(
             description=description,
             transport_backend=transport.backend,
             request_url=url,
+            missing_max_attempts=missing_max_attempts,
         )
     except _CURL_CFFI_REQUEST_EXCEPTION as exc:
         if not _switch_to_system_curl_after_curl_cffi_failure(
@@ -935,6 +971,7 @@ def _fetch_bytes(
             subprocess_kwargs=subprocess_kwargs,
             system_curl_path=system_curl_path,
             on_transport_fallback=on_transport_fallback,
+            missing_max_attempts=missing_max_attempts,
         )
 
 
@@ -1044,6 +1081,11 @@ def _parse_media_playlist(
     return init_uri, segments
 
 
+def _media_sequence(text: str) -> Optional[int]:
+    match = re.search(r"^#EXT-X-MEDIA-SEQUENCE:(\d+)", text, re.MULTILINE)
+    return int(match.group(1)) if match else None
+
+
 def _append_resource(
     url: str,
     destination: Path,
@@ -1096,6 +1138,7 @@ def _append_resource(
             description=description,
             impersonate=impersonate,
             stream=True,
+            session=transport.session,
         )
         try:
             return _append_chunks(
@@ -1169,11 +1212,12 @@ def _update_track(
     transport: ChaturbateHTTPTransport,
     user_agent: Optional[str],
     impersonate: str,
+    pool: ThreadPoolExecutor,
     initial_segments: int = 3,
     subprocess_kwargs: Optional[dict] = None,
     system_curl_path: Optional[str] = None,
     on_transport_fallback: Optional[Callable[[str], None]] = None,
-) -> float:
+) -> None:
     try:
         playlist_data = _fetch_bytes(
             track.playlist_url,
@@ -1192,9 +1236,9 @@ def _update_track(
             ) from exc
         raise
 
-    init_url, segments = _parse_media_playlist(
-        playlist_data.decode("utf-8", "replace"), track.playlist_url
-    )
+    playlist_text = playlist_data.decode("utf-8", "replace")
+    init_url, segments = _parse_media_playlist(playlist_text, track.playlist_url)
+    first_sequence = _media_sequence(playlist_text)
     if not segments:
         raise RuntimeError(
             f"The {track.kind} playlist contained no complete EXTINF segments"
@@ -1220,44 +1264,119 @@ def _update_track(
         track.bytes_written += size
         track.initialized = True
         for segment in segments[:-initial_segments]:
-            track.seen_segments.add(segment[0])
+            track.seen_segments.add(urlsplit(segment[0]).path)
 
-    new_segments = {
-        url: duration for url, duration in segments
-        if url not in track.seen_segments
-    }
-    if not new_segments:
-        return 0.0
-
-    def fetch_segment(segment_url: str) -> bytes:
-        return _fetch_bytes(
-            segment_url,
-            transport=transport,
-            user_agent=user_agent,
-            description=f"{track.kind} media segment",
-            impersonate=impersonate,
-            subprocess_kwargs=subprocess_kwargs,
-            system_curl_path=system_curl_path,
-            on_transport_fallback=on_transport_fallback,
-        )
-
-    added_duration = 0.0
-    with ThreadPoolExecutor(max_workers=_MAX_PARALLEL_SEGMENTS) as pool:
-        # map() returns the segments in playlist order, whichever finishes first.
-        for (segment_url, duration), data in zip(
-            new_segments.items(), pool.map(fetch_segment, new_segments)
-        ):
-            size = _append_chunks(
-                [data],
-                track.fragment_path,
+    def fetch_segment(segment_url: str) -> Optional[bytes]:
+        try:
+            return _fetch_bytes(
+                segment_url,
+                transport=transport,
+                user_agent=user_agent,
                 description=f"{track.kind} media segment",
+                impersonate=impersonate,
+                subprocess_kwargs=subprocess_kwargs,
+                system_curl_path=system_curl_path,
+                on_transport_fallback=on_transport_fallback,
+                missing_max_attempts=_MISSING_SEGMENT_MAX_ATTEMPTS,
             )
-            track.seen_segments.add(segment_url)
-            track.segment_count += 1
-            track.bytes_written += size
-            track.duration_written += duration
-            added_duration += duration
-    return added_duration
+        except CurlHTTPError as exc:
+            if exc.status == 403:
+                raise
+            error: BaseException = exc
+        except (
+            _CURL_CFFI_REQUEST_EXCEPTION,
+            CurlTransportError,
+            subprocess.TimeoutExpired,
+        ) as exc:
+            error = exc
+        # One bad segment shouldn't end the recording.
+        debug_log(
+            "Chaturbate",
+            f"Gave up on a {track.kind} segment: {_redact_urls(str(error))}",
+        )
+        return None
+
+    # Ask again for segments that were refused because the link had expired.
+    listed_urls = {urlsplit(url).path: url for url, _ in segments}
+    new_query = urlsplit(segments[-1][0]).query
+    for segment in track.pending:
+        if segment.playlist_url != track.playlist_url and _was_refused(segment):
+            parts = urlsplit(segment.url)
+            segment.url = listed_urls.get(
+                parts.path, parts._replace(query=new_query).geturl()
+            )
+            segment.playlist_url = track.playlist_url
+            segment.download = pool.submit(fetch_segment, segment.url)
+
+    for index, (segment_url, duration) in enumerate(segments):
+        path = urlsplit(segment_url).path
+        if path in track.seen_segments:
+            continue
+        track.seen_segments.add(path)
+        missed_before = 0
+        if first_sequence is not None:
+            sequence = first_sequence + index
+            if track.last_sequence is not None:
+                missed_before = max(0, sequence - track.last_sequence - 1)
+            track.last_sequence = sequence
+        track.pending.append(PendingSegment(
+            segment_url,
+            duration,
+            track.playlist_url,
+            pool.submit(fetch_segment, segment_url),
+            missed_before,
+        ))
+
+    _write_segments(track)
+
+
+def _was_refused(segment: PendingSegment) -> bool:
+    if not segment.download.done():
+        return False
+    error = segment.download.exception()
+    return isinstance(error, CurlHTTPError) and error.status == 403
+
+
+def _write_segments(track: Track, *, finish: bool = False) -> None:
+    """Write the downloaded segments in order, up to the first unfinished one.
+
+    With finish, wait for the unfinished ones and leave out any that failed.
+    """
+    while track.pending:
+        segment = track.pending[0]
+        if finish:
+            wait([segment.download])
+        elif not segment.download.done():
+            return
+        if _was_refused(segment):
+            if not finish:
+                if segment.playlist_url != track.playlist_url:
+                    return  # The next update asks again with the new link.
+                segment.download.result()  # Raises the error.
+            data = None
+        else:
+            data = segment.download.result()
+
+        track.pending.popleft()
+        track.skipped_segments += segment.missed_before
+        if not data:
+            track.skipped_segments += 1
+            continue
+        if track.skipped_segments:
+            debug_log(
+                "Chaturbate",
+                f"Missed {track.skipped_segments} {track.kind} segment(s)",
+            )
+            track.missed_segments += track.skipped_segments
+            track.missed_duration += track.skipped_segments * segment.duration
+            track.skipped_segments = 0
+        track.bytes_written += _append_chunks(
+            [data],
+            track.fragment_path,
+            description=f"{track.kind} media segment",
+        )
+        track.segment_count += 1
+        track.duration_written += segment.duration
 
 
 def _audio_has_holes(
@@ -1621,8 +1740,8 @@ class ChaturbateSiteAdapter:
         if not transport.available:
             return ChaturbateDownloadResult("error", transport.message)
 
-        try:
-            entries = _extract_playlists(
+        def find_playlists() -> list[tuple[str, str]]:
+            return _extract_playlists(
                 stream_url,
                 ytdlp_path=ytdlp_path,
                 user_agent=user_agent,
@@ -1631,6 +1750,9 @@ class ChaturbateSiteAdapter:
                 impersonate=_impersonation_browser(browser),
                 subprocess_kwargs=subprocess_kwargs,
             )
+
+        try:
+            entries = find_playlists()
             log("Found LL-HLS tracks: " + ", ".join(kind for kind, _ in entries))
         except CurlHTTPError as exc:
             if exc.status == 410:
@@ -1663,22 +1785,46 @@ class ChaturbateSiteAdapter:
         # Only set once the raw tracks are no longer needed, so that a failed
         # merge or an unexpected error never deletes the recording.
         discard_capture = False
+        # Kept for the whole recording, so each thread can reuse its connection.
+        track_pool = ThreadPoolExecutor(max_workers=len(entries))
+        segment_pools = {
+            kind: ThreadPoolExecutor(max_workers=_MAX_PARALLEL_SEGMENTS)
+            for kind, _ in entries
+        }
+        if transport.backend == "curl_cffi":
+            transport.session = requests.Session()
         try:
             tracks = [
                 Track(kind, playlist, temp_dir / f"{kind}_fragments.mp4")
                 for kind, playlist in entries
             ]
 
-            def update_track(track: Track) -> float:
-                return _update_track(
+            def update_track(track: Track) -> None:
+                _update_track(
                     track,
                     transport=transport,
                     user_agent=user_agent,
                     impersonate=_impersonation_browser(browser),
+                    pool=segment_pools[track.kind],
                     subprocess_kwargs=subprocess_kwargs,
                     system_curl_path=system_curl_path,
                     on_transport_fallback=log,
                 )
+
+            def refresh_links(expired: CurlHTTPError) -> None:
+                log("The stream link was refused (HTTP 403); getting a new one...")
+                try:
+                    links = dict(find_playlists())
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    debug_exception("Chaturbate", "could not get a new link", exc)
+                    raise expired from exc
+                for track in tracks:
+                    link = links.get(track.kind, "")
+                    if urlsplit(link).path != urlsplit(track.playlist_url).path:
+                        # A restarted stream can't be added to the same file.
+                        raise StreamEnded("the stream was restarted or changed")
+                for track in tracks:
+                    track.playlist_url = links[track.kind]
 
             split_requested = False
             stream_ended = False
@@ -1687,6 +1833,9 @@ class ChaturbateSiteAdapter:
             failure_logged = False
             detected_format: Optional[tuple[str, int]] = None
             last_probe_segment_count = 0
+            counts_at_refresh: list[int] = []
+            last_segment_count = 0
+            last_progress = time.monotonic()
 
             try:
                 while True:
@@ -1695,8 +1844,31 @@ class ChaturbateSiteAdapter:
                         break
                     update_started = time.monotonic()
                     # Side by side, so a slow video doesn't delay the audio.
-                    with ThreadPoolExecutor(max_workers=len(tracks)) as pool:
-                        list(pool.map(update_track, tracks))
+                    updates = [track_pool.submit(update_track, t) for t in tracks]
+                    wait(updates)
+                    try:
+                        for update in updates:
+                            update.result()
+                    except CurlHTTPError as exc:
+                        # Give up if the last new link didn't help every track.
+                        counts = [track.segment_count for track in tracks]
+                        if exc.status != 403 or any(
+                            count == before
+                            for count, before in zip(counts, counts_at_refresh)
+                        ):
+                            raise
+                        refresh_links(exc)
+                        counts_at_refresh = counts
+                        continue
+
+                    count = sum(track.segment_count for track in tracks)
+                    if count > last_segment_count:
+                        last_segment_count = count
+                        last_progress = time.monotonic()
+                    elif time.monotonic() - last_progress > _NO_PROGRESS_SECONDS:
+                        raise StreamEnded(
+                            f"nothing new for {_NO_PROGRESS_SECONDS} seconds"
+                        )
 
                     if should_stop and should_stop():
                         stopped = True
@@ -1733,7 +1905,6 @@ class ChaturbateSiteAdapter:
                         log(f"Reached split duration target ({elapsed:.1f}s)")
                         break
 
-                    count = sum(track.segment_count for track in tracks)
                     debug_log(
                         "Chaturbate",
                         f"captured {count} media segments, {total_bytes / 1024:.0f} KiB",
@@ -1761,6 +1932,20 @@ class ChaturbateSiteAdapter:
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 failure = str(exc)
                 debug_exception("Chaturbate", "LL-HLS capture failed", exc)
+
+            try:
+                for track in tracks:
+                    _write_segments(track, finish=True)
+            except (OSError, RuntimeError) as exc:
+                failure = failure or str(exc)
+                debug_exception("Chaturbate", "could not save the last segments", exc)
+
+            missed = [
+                f"{track.missed_duration:.1f}s of {track.kind}"
+                for track in tracks if track.missed_segments
+            ]
+            if missed:
+                log(f"Could not download about {' and '.join(missed)} in time")
 
             if not any(track.segment_count for track in tracks):
                 discard_capture = True
@@ -1795,6 +1980,10 @@ class ChaturbateSiteAdapter:
                     "error", f"{exc}. Raw capture preserved at {temp_dir}"
                 )
         finally:
+            for pool in (track_pool, *segment_pools.values()):
+                pool.shutdown()
+            if transport.session:
+                transport.session.close()
             if discard_capture:
                 shutil.rmtree(temp_dir, ignore_errors=True)
 
