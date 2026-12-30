@@ -383,6 +383,40 @@ def _build_download_filename_stem(
     return filename
 
 
+_reserved_output_stems: set[str] = set()
+_reserved_output_stems_lock = threading.Lock()
+
+
+def _reserve_output_stem(stem: str) -> str:
+    """Return stem, or stem_001, stem_002... if that name is already taken.
+
+    Names of recordings in progress count too, as their files may not exist yet.
+    Release the result with _release_output_stem() once the recording is saved.
+    """
+    directory, name = os.path.split(stem)
+    with _reserved_output_stems_lock:
+        existing = [entry.lower() for entry in os.listdir(directory)]
+        candidate, number = name, 0
+        while (
+            os.path.join(directory, candidate).lower() in _reserved_output_stems
+            or any(
+                # Clips of a split recording are named "<name> segment 001.mp4".
+                entry.startswith((f"{candidate}.".lower(), f"{candidate} segment ".lower()))
+                for entry in existing
+            )
+        ):
+            number += 1
+            candidate = f"{name}_{number:03d}"
+        reserved = os.path.join(directory, candidate)
+        _reserved_output_stems.add(reserved.lower())
+        return reserved
+
+
+def _release_output_stem(stem: str) -> None:
+    with _reserved_output_stems_lock:
+        _reserved_output_stems.discard(stem.lower())
+
+
 DOWNLOAD_BANDWIDTH_LIMIT_ENABLED = False
 DOWNLOAD_BANDWIDTH_ESTIMATED_MB_S = 0.0
 DOWNLOAD_BANDWIDTH_SAFE_LIMIT_MB_S = 0.0
@@ -1408,16 +1442,20 @@ class DownloadWorker(QThread):
         self.target_segment_count = 0
         self.automatic_split = False
         self._expected_output_stem = ""
+        self._reserved_stems: list[str] = []
         self._chaturbate_stop = False
         os.makedirs(self.output_path, exist_ok=True)
 
-    def _build_output_path(self, filename: str) -> str:
-        """Resolve explicit template folders from the output root."""
-        output_file = os.path.join(
-            self.output_path, filename.replace("/", os.sep)
+    def _build_output_stem(self, filename_stem: str) -> str:
+        """Resolve explicit template folders from the output root, and pick a
+        name that isn't taken. Returns the path without its extension."""
+        stem = os.path.join(
+            self.output_path, filename_stem.replace("/", os.sep)
         )
-        os.makedirs(os.path.dirname(output_file), exist_ok=True)
-        return output_file
+        os.makedirs(os.path.dirname(stem), exist_ok=True)
+        stem = _reserve_output_stem(stem)
+        self._reserved_stems.append(stem)
+        return stem
 
     def _recording_user_agent(self) -> str:
         user_agent = get_user_agent()
@@ -1489,7 +1527,7 @@ class DownloadWorker(QThread):
             return None
 
         def make_stripchat_output_file(resolution: str, fps: int) -> str:
-            return self._build_output_path(
+            return self._build_output_stem(
                 _build_download_filename_stem(
                     self.filename_template,
                     self.stream_url,
@@ -1498,8 +1536,8 @@ class DownloadWorker(QThread):
                     resolution,
                     fps,
                     self.segment_number if self._during_split else None,
-                ) + ".mp4"
-            )
+                )
+            ) + ".mp4"
 
         result = STRIPCHAT_ADAPTER.download(
             stream_url=self.stream_url,
@@ -1594,7 +1632,7 @@ class DownloadWorker(QThread):
                 self.remuxing_signal.emit(self.stream_url, False)
             self.log_signal.emit(self.username, message)
 
-        output_file = self._build_output_path(
+        output_file = self._build_output_stem(
             _build_download_filename_stem(
                 self.filename_template,
                 self.stream_url,
@@ -1603,8 +1641,8 @@ class DownloadWorker(QThread):
                 "unknown",
                 0,
                 self.segment_number if self._during_split else None,
-            ) + ".mp4"
-        )
+            )
+        ) + ".mp4"
         self.resolution_signal.emit(self.stream_url, "", 0)
         if self.manual_stop:
             self.is_running = False
@@ -1710,7 +1748,7 @@ class DownloadWorker(QThread):
                 self.remuxing_signal.emit(self.stream_url, False)
             self.log_signal.emit(self.username, message)
 
-        output_file = self._build_output_path(
+        output_file = self._build_output_stem(
             _build_download_filename_stem(
                 self.filename_template,
                 self.stream_url,
@@ -1719,8 +1757,8 @@ class DownloadWorker(QThread):
                 "unknown",
                 0,
                 self.segment_number if self._during_split else None,
-            ) + ".mp4"
-        )
+            )
+        ) + ".mp4"
         self.resolution_signal.emit(self.stream_url, "", 0)
         if self.manual_stop:
             self.is_running = False
@@ -1810,7 +1848,7 @@ class DownloadWorker(QThread):
                 f"📦 Post-recording split size limit: {self.segment_size_mb} MB per clip",
             )
 
-        output_file = self._build_output_path(
+        output_file = self._build_output_stem(
             _build_download_filename_stem(
                 self.filename_template,
                 self.stream_url,
@@ -1819,8 +1857,8 @@ class DownloadWorker(QThread):
                 "unknown",
                 0,
                 self.segment_number if self._during_split else None,
-            ) + ".mp4"
-        )
+            )
+        ) + ".mp4"
         self.resolution_signal.emit(self.stream_url, "", 0)
         if self.manual_stop:
             self.is_running = False
@@ -2103,8 +2141,7 @@ class DownloadWorker(QThread):
                 fps or MAX_DOWNLOAD_FPS,
                 self.segment_number if self._during_split else None,
             )
-            self._expected_output_stem = self._build_output_path(filename_stem)
-            os.makedirs(os.path.dirname(self._expected_output_stem), exist_ok=True)
+            self._expected_output_stem = self._build_output_stem(filename_stem)
             if self.manual_stop:
                 return
 
@@ -2119,7 +2156,7 @@ class DownloadWorker(QThread):
                     f"*0-{self.target_duration_seconds}",
                 ])
             cmd.extend([
-                "-o", self._build_output_path(f"{filename_stem}.%(ext)s"),
+                "-o", f"{self._expected_output_stem}.%(ext)s",
                 "--no-overwrites", "--continue", "--no-part",
                 "--skip-unavailable-fragments", "--hls-use-mpegts",
                 "--no-live-from-start",
@@ -2280,6 +2317,8 @@ class DownloadWorker(QThread):
         finally:
             self.is_running = False
             self._run_finished = True
+            for stem in self._reserved_stems:
+                _release_output_stem(stem)
             self.finished_signal.emit(self.stream_url)
 
     def _has_nonempty_output(self) -> bool:
