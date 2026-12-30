@@ -851,6 +851,7 @@ class StreamItem:
     auto_start: bool = False
     current_status: StreamStatus = StreamStatus.OFFLINE
     download_active: bool = False
+    merging: bool = False  # download finished, FFmpeg is still saving the file
     row: int = -1
     last_check_time: float = 0
     download_start_time: float = 0
@@ -3092,6 +3093,7 @@ STATUS_STYLE = {
     StreamStatus.AWAY:    ("🌙 Away",    "#a78", "#2a1f2a"),
     StreamStatus.ERROR:   ("⚠ Error",   "#f66", "#3a1a1a"),
 }
+MERGING_STYLE = ("🎬 Merging", "#9df", "#1e3a4a")
 
 # ─────────────────────────────────────────────
 #  Persistence
@@ -5187,18 +5189,11 @@ class StreamDownloaderGUI(QMainWindow):
                     "border:1px solid #2a2a38; border-radius:4px;"
                 )
 
-        # Update status cell
-        text, fg, bg = STATUS_STYLE.get(status, ("?", "#888", "#1a1a1a"))
-        lbl = self._table.cellWidget(item.row, 3)
-        if lbl:
-            lbl.setText(text)
-            lbl.setStyleSheet(
-                f"font-size:11px; color:{fg}; background:{bg};"
-                "border-radius:4px; padding:2px 6px;"
-            )
+        self._update_status_label(item)
 
         # Log only on change
         if status != old:
+            text = STATUS_STYLE.get(status, ("?", "", ""))[0]
             colors = {
                 StreamStatus.ONLINE:  "#4CAF50",
                 StreamStatus.OFFLINE: "#777",
@@ -5220,7 +5215,8 @@ class StreamDownloaderGUI(QMainWindow):
             if item.queued:
                 item.queued = False
                 self._log_msg(f"🧹 Cleared queued state for {item.username}: stream went {status.value}", "#777")
-            if item.download_active:
+            # A merging download has already stopped; let it finish saving.
+            if item.download_active and not item.merging:
                 self._log_msg(f"🛑 Force stop: {item.username} ({status.value})", "#F44336")
                 self._stop_download(url)
 
@@ -5383,34 +5379,35 @@ class StreamDownloaderGUI(QMainWindow):
             self.checker.force_check(url)
 
     def _on_remuxing(self, url: str, is_remuxing: bool):
-        """Update the GUI to show 'Remuxing…' while Stripchat finishes a
-        partial capture. This is the step that makes Stop All *appear* to
-        hang for a few seconds -- the ffmpeg remux is still running."""
+        """Show 'Merging' and time it separately while FFmpeg saves the file,
+        which can take minutes for a long recording."""
         item = self.stream_items.get(url)
-        if not item:
+        if not item or item.merging == is_remuxing:
             return
+        item.merging = is_remuxing
+        self._update_status_label(item)
         if is_remuxing:
-            lbl = self._table.cellWidget(item.row, 3)
-            if lbl:
-                lbl.setText("🎬 Remuxing")
-                lbl.setStyleSheet(
-                    "font-size:11px; color:#9df; background:#1e3a4a;"
-                    "border-radius:4px; padding:2px 6px;"
-                )
-            self._log_msg(f"🎬 Remuxing partial capture: {item.username}", "#5b9bd5")
-        else:
-            lbl = self._table.cellWidget(item.row, 3)
-            if lbl:
-                text, fg, bg = STATUS_STYLE.get(
-                    item.current_status, ("?", "#888", "#1a1a1a")
-                )
-                lbl.setText(text)
-                lbl.setStyleSheet(
-                    f"font-size:11px; color:{fg}; background:{bg};"
-                    "border-radius:4px; padding:2px 6px;"
-                )
+            timer = self.download_timers.get(url)
+            if timer:
+                timer.start_timer()
+            self._log_msg(f"🎬 Merging recording: {item.username}", "#5b9bd5")
 
     # ── Helpers ─────────────────────────────────
+
+    def _update_status_label(self, item: StreamItem):
+        if item.merging:
+            text, fg, bg = MERGING_STYLE
+        else:
+            text, fg, bg = STATUS_STYLE.get(
+                item.current_status, ("?", "#888", "#1a1a1a")
+            )
+        lbl = self._table.cellWidget(item.row, 3)
+        if lbl:
+            lbl.setText(text)
+            lbl.setStyleSheet(
+                f"font-size:11px; color:{fg}; background:{bg};"
+                "border-radius:4px; padding:2px 6px;"
+            )
 
     def _cleanup_download(self, url: str):
         worker = self.download_workers.get(url)
@@ -5440,6 +5437,7 @@ class StreamDownloaderGUI(QMainWindow):
         item = self.stream_items.get(url)
         if item:
             item.download_active = False
+            item.merging = False
             item.download_start_time = 0
             self._update_dl_ui(url, False)
         self._update_download_info()
