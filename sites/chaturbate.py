@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import re
 import shutil
@@ -324,6 +325,8 @@ _REQUEST_RETRY_BASE_DELAY = 1.0
 _MISSING_SEGMENT_MAX_ATTEMPTS = 2
 # Finish the recording if no new segment arrives for this long.
 _NO_PROGRESS_SECONDS = 60
+_CAPTURE_PREFIX = "chaturbate_capture_"
+_CAPTURE_INFO = "capture.json"
 # The CDN limits the speed of each connection, and one connection can be too
 # slow for 1080p. Fetch a few segments at once so none expire before we get them.
 _MAX_PARALLEL_SEGMENTS = 4
@@ -1492,6 +1495,76 @@ def _mux_tracks(
         )
 
 
+def _write_capture_info(capture_dir: Path, output: Path) -> None:
+    """Note what recover_captures() needs if the app closes before the merge."""
+    info = {"output": output.name, "pid": os.getpid(), "started": time.time()}
+    try:
+        (capture_dir / _CAPTURE_INFO).write_text(json.dumps(info), encoding="utf-8")
+    except OSError as exc:
+        debug_exception("Chaturbate", "could not save capture details", exc)
+
+
+def recover_captures(
+    folder: Path,
+    *,
+    ffmpeg_path: str,
+    ffprobe_path: str,
+    is_in_use: Callable[[int, float], bool],
+    on_log: Callable[[str], None],
+    should_stop: Callable[[], bool],
+    subprocess_kwargs: Optional[dict] = None,
+) -> None:
+    """Merge recordings that were left unmerged when the app closed or crashed.
+
+    is_in_use(pid, started) says whether the app that started a capture is still
+    running. A capture is only deleted after it has been merged.
+    """
+    for capture_dir in sorted(folder.rglob(f"{_CAPTURE_PREFIX}*")):
+        if should_stop():
+            return
+        try:
+            info = json.loads(
+                (capture_dir / _CAPTURE_INFO).read_text(encoding="utf-8")
+            )
+            name = Path(info["output"]).name
+            if is_in_use(int(info["pid"]), float(info["started"])):
+                continue
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # Not a capture we know enough about to touch.
+
+        tracks = [
+            Track(kind, "", path)
+            for kind in ("video", "audio", "combined")
+            if (path := capture_dir / f"{kind}_fragments.mp4").is_file()
+            and path.stat().st_size
+        ]
+        if not tracks:
+            continue
+        on_log(f"Recovering unfinished recording: {name}")
+        merged = capture_dir / "recovered.mp4"
+        try:
+            _mux_tracks(
+                tracks,
+                merged,
+                ffmpeg_path=ffmpeg_path,
+                ffprobe_path=ffprobe_path,
+                subprocess_kwargs=subprocess_kwargs,
+            )
+            stem, number = f"{Path(name).stem} (recovered)", 1
+            output = capture_dir.parent / f"{stem}.mp4"
+            while output.exists():
+                number += 1
+                output = capture_dir.parent / f"{stem} {number}.mp4"
+            merged.rename(output)
+        except (OSError, RuntimeError) as exc:
+            merged.unlink(missing_ok=True)
+            debug_exception("Chaturbate", "could not recover a recording", exc)
+            on_log(f"Could not recover {name}. The raw capture is in {capture_dir}")
+            continue
+        shutil.rmtree(capture_dir, ignore_errors=True)
+        on_log(f"Recovered recording saved: {output.name}")
+
+
 def _probe_video_format(
     path: Path,
     *,
@@ -1780,8 +1853,9 @@ class ChaturbateSiteAdapter:
         output = Path(output_file)
         output.parent.mkdir(parents=True, exist_ok=True)
         temp_dir = Path(
-            tempfile.mkdtemp(prefix="chaturbate_capture_", dir=str(output.parent))
+            tempfile.mkdtemp(prefix=_CAPTURE_PREFIX, dir=str(output.parent))
         )
+        _write_capture_info(temp_dir, output)
         # Only set once the raw tracks are no longer needed, so that a failed
         # merge or an unexpected error never deletes the recording.
         discard_capture = False
