@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -211,12 +210,11 @@ if CURL_CFFI_BUNDLED:
         if CURL_CFFI_HTTP2_AVAILABLE:
             CURL_CFFI_HTTP_VERSION = CURL_HTTP_VERSION.V2TLS
 
-_SYSTEM_CURL_BROWSER_ALIASES = {
+_CURL_CFFI_BROWSER_ALIASES = {
     "brave": "chrome",
     "chromium": "chrome",
     "opera": "chrome",
 }
-_CURL_CFFI_BROWSER_ALIASES = dict(_SYSTEM_CURL_BROWSER_ALIASES)
 
 POLICY = SitePolicy(
     key="chaturbate.com",
@@ -288,31 +286,10 @@ class CurlTransportError(RuntimeError):
 
 @dataclass
 class ChaturbateHTTPTransport:
-    backend: str
-    curl_path: Optional[str]
-    http3_available: bool
-    supports_impersonation: bool
+    available: bool
     message: str
     # Keeps connections open between requests while recording.
     session: Optional[CurlSession] = field(default=None, repr=False, compare=False)
-    fallback_lock: threading.Lock = field(
-        default_factory=threading.Lock, repr=False, compare=False
-    )
-
-    @property
-    def available(self) -> bool:
-        return self.backend != "unavailable"
-
-
-@dataclass(frozen=True)
-class _SystemCurlCapabilities:
-    http2: bool
-    http3: bool
-    supports_impersonation: bool
-    error: str = ""
-
-
-_SYSTEM_CURL_CAPABILITIES: dict[str, _SystemCurlCapabilities] = {}
 
 
 class StreamEnded(RuntimeError):
@@ -387,34 +364,6 @@ def _session_parameter_present(url: str) -> bool:
         return False
 
 
-def _curl_response_diagnostic_headers(
-    header_path: Path,
-) -> tuple[Optional[str], Optional[str]]:
-    try:
-        lines = header_path.read_text(
-            encoding="iso-8859-1",
-            errors="replace",
-        ).splitlines()
-    except OSError:
-        return None, None
-
-    server_header: Optional[str] = None
-    x_reason_header: Optional[str] = None
-    for line in lines:
-        if line.startswith("HTTP/"):
-            server_header = None
-            x_reason_header = None
-            continue
-        name, separator, value = line.partition(":")
-        if not separator:
-            continue
-        if name.strip().lower() == "server":
-            server_header = value.strip()
-        elif name.strip().lower() == "x-reason":
-            x_reason_header = value.strip()
-    return server_header, x_reason_header
-
-
 def _run_capture(
     command: list[str],
     *,
@@ -478,143 +427,14 @@ def _impersonation_browser(browser: Optional[str]) -> str:
     return target or "firefox"
 
 
-def _system_curl_impersonation_browser(browser: str) -> str:
-    return _SYSTEM_CURL_BROWSER_ALIASES.get(browser, browser)
-
-
 def _curl_cffi_impersonation_browser(browser: str) -> str:
     return _CURL_CFFI_BROWSER_ALIASES.get(browser, browser)
 
 
-def _system_curl_candidates(configured_path: Optional[str]) -> list[str]:
-    candidates: list[str] = []
-    configured = (configured_path or "").strip()
-    if configured:
-        expanded = str(Path(configured).expanduser())
-        has_directory = os.sep in expanded or (
-            os.altsep is not None and os.altsep in expanded
-        )
-        resolved = expanded if has_directory else shutil.which(expanded) or expanded
-        candidates.append(resolved)
-
-    executable_names = ("curl.exe", "curl") if os.name == "nt" else ("curl",)
-    for executable in executable_names:
-        discovered = shutil.which(executable)
-        if discovered:
-            candidates.append(discovered)
-    return list(dict.fromkeys(candidates))
-
-
-def _probe_system_curl(
-    curl_path: str,
-    subprocess_kwargs: Optional[dict],
-) -> _SystemCurlCapabilities:
-    cache_key = os.path.normcase(os.path.abspath(curl_path))
-    if cache_key in _SYSTEM_CURL_CAPABILITIES:
-        return _SYSTEM_CURL_CAPABILITIES[cache_key]
-
-    try:
-        version_result = subprocess.run(
-            [curl_path, "--version"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-            **(subprocess_kwargs or {}),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        capabilities = _SystemCurlCapabilities(
-            False, False, False, f"{curl_path}: {exc}"
-        )
-    else:
-        if version_result.returncode != 0:
-            detail = (version_result.stderr or "").strip()
-            capabilities = _SystemCurlCapabilities(
-                False,
-                False,
-                False,
-                f"{curl_path}: {detail or f'exit {version_result.returncode}'}",
-            )
-        else:
-            features_line = next(
-                (
-                    line.partition(":")[2]
-                    for line in version_result.stdout.splitlines()
-                    if line.lower().startswith("features:")
-                ),
-                "",
-            )
-            feature_names = set(re.findall(r"[A-Z0-9]+", features_line.upper()))
-            try:
-                help_result = subprocess.run(
-                    [curl_path, "--help", "all"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=5,
-                    **(subprocess_kwargs or {}),
-                )
-                supports_impersonation = (
-                    help_result.returncode == 0
-                    and "--impersonate" in help_result.stdout
-                )
-            except (OSError, subprocess.SubprocessError):
-                supports_impersonation = False
-            capabilities = _SystemCurlCapabilities(
-                http2="HTTP2" in feature_names,
-                http3="HTTP3" in feature_names,
-                supports_impersonation=supports_impersonation,
-            )
-
-    _SYSTEM_CURL_CAPABILITIES[cache_key] = capabilities
-    return capabilities
-
-
-def _resolve_system_curl_transport(
-    system_curl_path: Optional[str],
-    subprocess_kwargs: Optional[dict],
-) -> tuple[Optional[ChaturbateHTTPTransport], list[str]]:
-    failures: list[str] = []
-    candidates = _system_curl_candidates(system_curl_path)
-    if not candidates:
-        failures.append("no system curl executable was found")
-    for curl_path in candidates:
-        capabilities = _probe_system_curl(curl_path, subprocess_kwargs)
-        if capabilities.http2:
-            return (
-                ChaturbateHTTPTransport(
-                    backend="system_curl",
-                    curl_path=curl_path,
-                    http3_available=capabilities.http3,
-                    supports_impersonation=capabilities.supports_impersonation,
-                    message=(
-                        f"Chaturbate HTTP transport: system curl ({curl_path}); "
-                        "HTTP/1.1 available, HTTP/2 available, "
-                        f"HTTP/3 {'available' if capabilities.http3 else 'unavailable'}"
-                    ),
-                ),
-                failures,
-            )
-        if capabilities.error:
-            failures.append(capabilities.error)
-        else:
-            failures.append(
-                f"{curl_path}: HTTP/1.1 available, HTTP/2 unavailable, "
-                f"HTTP/3 {'available' if capabilities.http3 else 'unavailable'}"
-            )
-    return None, failures
-
-
-def resolve_chaturbate_transport(
-    system_curl_path: Optional[str] = None,
-    subprocess_kwargs: Optional[dict] = None,
-) -> ChaturbateHTTPTransport:
+def resolve_chaturbate_transport() -> ChaturbateHTTPTransport:
     if CURL_CFFI_BUNDLED and CURL_CFFI_HTTP2_AVAILABLE:
         return ChaturbateHTTPTransport(
-            backend="curl_cffi",
-            curl_path=None,
-            http3_available=CURL_CFFI_HTTP3_AVAILABLE,
-            supports_impersonation=True,
+            available=True,
             message=(
                 f"Chaturbate HTTP transport: bundled curl_cffi {CURL_CFFI_VERSION}; "
                 "HTTP/1.1 available, HTTP/2 available, "
@@ -622,84 +442,28 @@ def resolve_chaturbate_transport(
             ),
         )
 
-    failures: list[str] = []
     if CURL_CFFI_BUNDLED and _CURL_CFFI_IMPORT_ERROR:
-        failures.append(
-            f"bundled curl_cffi could not initialize: {_CURL_CFFI_IMPORT_ERROR}"
-        )
+        reason = f"bundled curl_cffi could not initialize: {_CURL_CFFI_IMPORT_ERROR}"
     elif CURL_CFFI_BUNDLED and CURL_CFFI_VERSION_TEXT.startswith("unavailable"):
-        failures.append(
-            f"bundled curl_cffi could not initialize: {CURL_CFFI_VERSION_TEXT}"
-        )
+        reason = f"bundled curl_cffi could not initialize: {CURL_CFFI_VERSION_TEXT}"
     elif CURL_CFFI_BUNDLED:
-        failures.append(
+        reason = (
             "bundled curl_cffi: HTTP/1.1 available, HTTP/2 unavailable, "
             f"HTTP/3 {'available' if CURL_CFFI_HTTP3_AVAILABLE else 'unavailable'}"
         )
     elif _CURL_CFFI_IMPORT_ERROR:
-        failures.append(
-            f"bundled curl_cffi could not be loaded: {_CURL_CFFI_IMPORT_ERROR}"
-        )
+        reason = f"bundled curl_cffi could not be loaded: {_CURL_CFFI_IMPORT_ERROR}"
     else:
-        failures.append("bundled curl_cffi is unavailable")
+        reason = "bundled curl_cffi is unavailable"
 
-    system_transport, curl_failures = _resolve_system_curl_transport(
-        system_curl_path, subprocess_kwargs
-    )
-    if system_transport:
-        return system_transport
-    failures.extend(curl_failures)
-
-    reason = "; ".join(failures)
     return ChaturbateHTTPTransport(
-        backend="unavailable",
-        curl_path=None,
-        http3_available=False,
-        supports_impersonation=False,
+        available=False,
         message=(
             "⚠ Chaturbate previews and downloads need an HTTP/2-capable client. "
             f"{reason}. Run setup.sh or setup_windows.bat to install bundled "
-            "curl_cffi, or set an HTTP/2-enabled curl executable in "
-            "Settings > Browser - Cookies."
+            "curl_cffi."
         ),
     )
-
-
-def _switch_to_system_curl_after_curl_cffi_failure(
-    transport: ChaturbateHTTPTransport,
-    *,
-    system_curl_path: Optional[str],
-    subprocess_kwargs: Optional[dict],
-    error: Exception,
-    on_transport_fallback: Optional[Callable[[str], None]],
-) -> bool:
-    with transport.fallback_lock:
-        if transport.backend == "system_curl":
-            return True  # Another download already switched.
-        if transport.backend != "curl_cffi":
-            return False
-        fallback, _ = _resolve_system_curl_transport(
-            system_curl_path, subprocess_kwargs
-        )
-        if fallback is None:
-            return False
-
-        transport.curl_path = fallback.curl_path
-        transport.http3_available = fallback.http3_available
-        transport.supports_impersonation = fallback.supports_impersonation
-        transport.message = fallback.message
-        # Last, because other downloads check it before using the rest.
-        transport.backend = fallback.backend
-    message = (
-        f"bundled curl_cffi request failed after retries "
-        f"({_redact_urls(str(error))}); switching to system curl "
-        f"({fallback.curl_path})"
-    )
-    if on_transport_fallback:
-        on_transport_fallback(message)
-    else:
-        debug_log("Chaturbate", message)
-    return True
 
 
 def _is_retryable_http_status(status: int) -> bool:
@@ -710,7 +474,6 @@ def _retry_chaturbate_request(
     operation: Callable[[], _RetryResult],
     *,
     description: str,
-    transport_backend: Optional[str] = None,
     request_url: Optional[str] = None,
     missing_max_attempts: int = _REQUEST_MAX_ATTEMPTS,
 ) -> _RetryResult:
@@ -722,15 +485,6 @@ def _retry_chaturbate_request(
             failure = f"{description} request failed with HTTP {exc.status}"
             if description == "video playlist":
                 diagnostics: list[str] = []
-                if transport_backend:
-                    transport_name = (
-                        "bundled curl_cffi"
-                        if transport_backend == "curl_cffi"
-                        else "system curl"
-                        if transport_backend == "system_curl"
-                        else transport_backend
-                    )
-                    diagnostics.append(f"transport={transport_name}")
                 if exc.server_header:
                     diagnostics.append(
                         f"server={exc.server_header[:200]!r}"
@@ -790,40 +544,6 @@ def _retry_chaturbate_request(
     raise AssertionError("request retry loop exited unexpectedly")
 
 
-def _curl_args(
-    transport: ChaturbateHTTPTransport,
-    *,
-    user_agent: Optional[str],
-    impersonate: str,
-) -> list[str]:
-    if not transport.curl_path:
-        raise RuntimeError("System curl was selected without an executable path")
-    command = [
-        transport.curl_path,
-        "--http2",
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--max-time",
-        "20",
-        "--user-agent",
-        user_agent or DEFAULT_USER_AGENT,
-        "--header",
-        f"Origin: {ORIGIN}",
-        "--header",
-        f"Referer: {REFERER}",
-        "--header",
-        "Accept: */*",
-    ]
-    if transport.supports_impersonation:
-        command.extend([
-            "--impersonate",
-            _system_curl_impersonation_browser(impersonate),
-        ])
-    return command
-
-
 def _request(
     url: str,
     *,
@@ -880,62 +600,9 @@ def _fetch_bytes(
     user_agent: Optional[str],
     description: str,
     impersonate: str,
-    subprocess_kwargs: Optional[dict] = None,
-    system_curl_path: Optional[str] = None,
-    on_transport_fallback: Optional[Callable[[str], None]] = None,
     missing_max_attempts: int = _REQUEST_MAX_ATTEMPTS,
 ) -> bytes:
-    if transport.backend == "system_curl":
-        def fetch_system_curl() -> bytes:
-            base_command = _curl_args(
-                transport,
-                user_agent=user_agent,
-                impersonate=impersonate,
-            )
-            if description == "video playlist":
-                with tempfile.TemporaryDirectory(
-                    prefix="chaturbate_playlist_"
-                ) as temp_name:
-                    header_path = Path(temp_name) / "response-headers"
-                    command = base_command + [
-                        "--dump-header",
-                        str(header_path),
-                        url,
-                    ]
-                    debug_log("Chaturbate", f"Requesting {description}")
-                    try:
-                        return _run_capture(
-                            command,
-                            description=description,
-                            timeout=25,
-                            subprocess_kwargs=subprocess_kwargs,
-                        )
-                    except CurlHTTPError as exc:
-                        (
-                            exc.server_header,
-                            exc.x_reason_header,
-                        ) = _curl_response_diagnostic_headers(header_path)
-                        raise
-            command = base_command + [url]
-            debug_log("Chaturbate", f"Requesting {description}")
-            return _run_capture(
-                command,
-                description=description,
-                timeout=25,
-                subprocess_kwargs=subprocess_kwargs,
-            )
-
-        return _retry_chaturbate_request(
-            fetch_system_curl,
-            description=description,
-            transport_backend=transport.backend,
-            request_url=url,
-            missing_max_attempts=missing_max_attempts,
-        )
-    if not transport.available:
-        raise RuntimeError(transport.message)
-
-    def fetch_curl_cffi() -> bytes:
+    def fetch() -> bytes:
         response = _request(
             url,
             user_agent=user_agent,
@@ -948,34 +615,12 @@ def _fetch_bytes(
         finally:
             response.close()
 
-    try:
-        return _retry_chaturbate_request(
-            fetch_curl_cffi,
-            description=description,
-            transport_backend=transport.backend,
-            request_url=url,
-            missing_max_attempts=missing_max_attempts,
-        )
-    except _CURL_CFFI_REQUEST_EXCEPTION as exc:
-        if not _switch_to_system_curl_after_curl_cffi_failure(
-            transport,
-            system_curl_path=system_curl_path,
-            subprocess_kwargs=subprocess_kwargs,
-            error=exc,
-            on_transport_fallback=on_transport_fallback,
-        ):
-            raise
-        return _fetch_bytes(
-            url,
-            transport=transport,
-            user_agent=user_agent,
-            description=description,
-            impersonate=impersonate,
-            subprocess_kwargs=subprocess_kwargs,
-            system_curl_path=system_curl_path,
-            on_transport_fallback=on_transport_fallback,
-            missing_max_attempts=missing_max_attempts,
-        )
+    return _retry_chaturbate_request(
+        fetch,
+        description=description,
+        request_url=url,
+        missing_max_attempts=missing_max_attempts,
+    )
 
 
 def _extract_playlists(
@@ -1097,44 +742,8 @@ def _append_resource(
     user_agent: Optional[str],
     description: str,
     impersonate: str,
-    subprocess_kwargs: Optional[dict] = None,
-    system_curl_path: Optional[str] = None,
-    on_transport_fallback: Optional[Callable[[str], None]] = None,
 ) -> int:
-    if transport.backend == "system_curl":
-        def append_system_curl_resource() -> int:
-            with tempfile.TemporaryDirectory(
-                prefix="chaturbate_segment_", dir=str(destination.parent)
-            ) as temp_name:
-                payload_path = Path(temp_name) / "segment"
-                command = _curl_args(
-                    transport,
-                    user_agent=user_agent,
-                    impersonate=impersonate,
-                ) + ["--output", str(payload_path), url]
-                debug_log("Chaturbate", f"Requesting {description}")
-                _run_capture(
-                    command,
-                    description=description,
-                    timeout=25,
-                    subprocess_kwargs=subprocess_kwargs,
-                )
-                with payload_path.open("rb") as payload:
-                    return _append_chunks(
-                        iter(lambda: payload.read(65536), b""),
-                        destination,
-                        description=description,
-                    )
-
-        return _retry_chaturbate_request(
-            append_system_curl_resource,
-            description=description,
-        )
-
-    if not transport.available:
-        raise RuntimeError(transport.message)
-
-    def append_curl_cffi_resource() -> int:
+    def append() -> int:
         response = _request(
             url,
             user_agent=user_agent,
@@ -1152,31 +761,7 @@ def _append_resource(
         finally:
             response.close()
 
-    try:
-        return _retry_chaturbate_request(
-            append_curl_cffi_resource,
-            description=description,
-        )
-    except _CURL_CFFI_REQUEST_EXCEPTION as exc:
-        if not _switch_to_system_curl_after_curl_cffi_failure(
-            transport,
-            system_curl_path=system_curl_path,
-            subprocess_kwargs=subprocess_kwargs,
-            error=exc,
-            on_transport_fallback=on_transport_fallback,
-        ):
-            raise
-        return _append_resource(
-            url,
-            destination,
-            transport=transport,
-            user_agent=user_agent,
-            description=description,
-            impersonate=impersonate,
-            subprocess_kwargs=subprocess_kwargs,
-            system_curl_path=system_curl_path,
-            on_transport_fallback=on_transport_fallback,
-        )
+    return _retry_chaturbate_request(append, description=description)
 
 
 def _append_chunks(
@@ -1217,9 +802,6 @@ def _update_track(
     impersonate: str,
     pool: ThreadPoolExecutor,
     initial_segments: int = 3,
-    subprocess_kwargs: Optional[dict] = None,
-    system_curl_path: Optional[str] = None,
-    on_transport_fallback: Optional[Callable[[str], None]] = None,
 ) -> None:
     try:
         playlist_data = _fetch_bytes(
@@ -1228,9 +810,6 @@ def _update_track(
             user_agent=user_agent,
             description=f"{track.kind} playlist",
             impersonate=impersonate,
-            subprocess_kwargs=subprocess_kwargs,
-            system_curl_path=system_curl_path,
-            on_transport_fallback=on_transport_fallback,
         )
     except CurlHTTPError as exc:
         if exc.status == 410:
@@ -1260,9 +839,6 @@ def _update_track(
             user_agent=user_agent,
             description=f"{track.kind} init segment",
             impersonate=impersonate,
-            subprocess_kwargs=subprocess_kwargs,
-            system_curl_path=system_curl_path,
-            on_transport_fallback=on_transport_fallback,
         )
         track.bytes_written += size
         track.initialized = True
@@ -1277,20 +853,13 @@ def _update_track(
                 user_agent=user_agent,
                 description=f"{track.kind} media segment",
                 impersonate=impersonate,
-                subprocess_kwargs=subprocess_kwargs,
-                system_curl_path=system_curl_path,
-                on_transport_fallback=on_transport_fallback,
                 missing_max_attempts=_MISSING_SEGMENT_MAX_ATTEMPTS,
             )
         except CurlHTTPError as exc:
             if exc.status == 403:
                 raise
             error: BaseException = exc
-        except (
-            _CURL_CFFI_REQUEST_EXCEPTION,
-            CurlTransportError,
-            subprocess.TimeoutExpired,
-        ) as exc:
+        except _CURL_CFFI_REQUEST_EXCEPTION as exc:
             error = exc
         # One bad segment shouldn't end the recording.
         debug_log(
@@ -1630,9 +1199,6 @@ def _preview_track_data(
     transport: ChaturbateHTTPTransport,
     user_agent: Optional[str],
     impersonate: str,
-    subprocess_kwargs: Optional[dict],
-    system_curl_path: Optional[str],
-    on_transport_fallback: Optional[Callable[[str], None]],
 ) -> bytes:
     playlist = _fetch_bytes(
         playlist_url,
@@ -1640,9 +1206,6 @@ def _preview_track_data(
         user_agent=user_agent,
         description="video playlist",
         impersonate=impersonate,
-        subprocess_kwargs=subprocess_kwargs,
-        system_curl_path=system_curl_path,
-        on_transport_fallback=on_transport_fallback,
     ).decode("utf-8", "replace")
     init_url, segments = _parse_media_playlist(playlist, playlist_url)
     if not init_url or not segments:
@@ -1657,9 +1220,6 @@ def _preview_track_data(
             user_agent=user_agent,
             description="video init segment",
             impersonate=impersonate,
-            subprocess_kwargs=subprocess_kwargs,
-            system_curl_path=system_curl_path,
-            on_transport_fallback=on_transport_fallback,
         )
         for segment in segments[-3:]:
             _append_resource(
@@ -1669,9 +1229,6 @@ def _preview_track_data(
                 user_agent=user_agent,
                 description="video media segment",
                 impersonate=impersonate,
-                subprocess_kwargs=subprocess_kwargs,
-                system_curl_path=system_curl_path,
-                on_transport_fallback=on_transport_fallback,
             )
         return fragment_path.read_bytes()
 
@@ -1701,12 +1258,9 @@ class ChaturbateSiteAdapter:
         cookie_args: Optional[list[str]] = None,
         format_selector: Optional[str] = None,
         subprocess_kwargs: Optional[dict] = None,
-        system_curl_path: Optional[str] = None,
     ) -> Optional[tuple[bytes, int, int]]:
         width, height = 320, 180
-        transport = resolve_chaturbate_transport(
-            system_curl_path, subprocess_kwargs
-        )
+        transport = resolve_chaturbate_transport()
         if not transport.available:
             return None
         try:
@@ -1728,11 +1282,6 @@ class ChaturbateSiteAdapter:
                 transport=transport,
                 user_agent=user_agent,
                 impersonate=_impersonation_browser(browser),
-                subprocess_kwargs=subprocess_kwargs,
-                system_curl_path=system_curl_path,
-                on_transport_fallback=lambda message: debug_log(
-                    "Chaturbate", message
-                ),
             )
             result = subprocess.run(
                 [
@@ -1800,16 +1349,13 @@ class ChaturbateSiteAdapter:
         max_duration_seconds: int = 0,
         target_size_mb: int = 0,
         subprocess_kwargs: Optional[dict] = None,
-        system_curl_path: Optional[str] = None,
     ) -> ChaturbateDownloadResult:
         def log(message: str) -> None:
             debug_log("Chaturbate", message)
             if on_log:
                 on_log(message)
 
-        transport = resolve_chaturbate_transport(
-            system_curl_path, subprocess_kwargs
-        )
+        transport = resolve_chaturbate_transport()
         if not transport.available:
             return ChaturbateDownloadResult("error", transport.message)
 
@@ -1865,8 +1411,7 @@ class ChaturbateSiteAdapter:
             kind: ThreadPoolExecutor(max_workers=_MAX_PARALLEL_SEGMENTS)
             for kind, _ in entries
         }
-        if transport.backend == "curl_cffi":
-            transport.session = requests.Session()
+        transport.session = requests.Session()
         try:
             tracks = [
                 Track(kind, playlist, temp_dir / f"{kind}_fragments.mp4")
@@ -1880,9 +1425,6 @@ class ChaturbateSiteAdapter:
                     user_agent=user_agent,
                     impersonate=_impersonation_browser(browser),
                     pool=segment_pools[track.kind],
-                    subprocess_kwargs=subprocess_kwargs,
-                    system_curl_path=system_curl_path,
-                    on_transport_fallback=log,
                 )
 
             def refresh_links(expired: CurlHTTPError) -> None:
