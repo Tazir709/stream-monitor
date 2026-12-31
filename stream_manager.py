@@ -43,6 +43,10 @@ if not _already_there:
         sys.exit(1)
     os.execv(str(_target_python), [str(_target_python), str(Path(__file__).resolve()), *sys.argv[1:]])
 
+# The default output folder is a relative path. Windows can start the app in
+# C:\Windows\System32, and recordings would end up there.
+os.chdir(_script_dir)
+
 import subprocess
 import tempfile
 import time
