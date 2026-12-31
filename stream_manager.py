@@ -1033,7 +1033,6 @@ class SharedPreviewWorker(QThread):
         self._lock = threading.Lock()
         self._live_urls: list[str] = []
         self._stream_url_cache: dict[str, tuple[str, float]] = {}
-        self._pixmap_cache: dict[str, QPixmap] = {}
         self._last_capture: dict[str, float] = {}
         self._ffmpeg_processes: list[subprocess.Popen] = []
         self._current_status: dict[str, StreamStatus] = {}
@@ -1053,18 +1052,14 @@ class SharedPreviewWorker(QThread):
                     self._pending_captures.put(url)
             else:
                 self._live_urls = [u for u in self._live_urls if u != url]
-                self._pixmap_cache.pop(url, None)
                 self._stream_url_cache.pop(url, None)
 
     def remove_url(self, url: str):
         with self._lock:
             self._live_urls = [u for u in self._live_urls if u != url]
-            for d in (self._last_capture, self._pixmap_cache,
+            for d in (self._last_capture,
                       self._stream_url_cache, self._current_status):
                 d.pop(url, None)
-
-    def get_cached_pixmap(self, url: str) -> Optional[QPixmap]:
-        return self._pixmap_cache.get(url)
 
     def stop(self):
         self._running = False
@@ -1167,7 +1162,6 @@ class SharedPreviewWorker(QThread):
                 img = QImage(image_bytes, width, height, width * 3, QImage.Format_RGB888)
                 px = QPixmap.fromImage(img)
                 if not px.isNull():
-                    self._pixmap_cache[page_url] = px
                     self.preview_updated.emit(page_url, px)
                     return
                 debug_log("preview", f"Stripchat preview produced null pixmap for {page_url}")
@@ -1196,7 +1190,6 @@ class SharedPreviewWorker(QThread):
                     )
                     pixmap = QPixmap.fromImage(img)
                     if not pixmap.isNull():
-                        self._pixmap_cache[page_url] = pixmap
                         self.preview_updated.emit(page_url, pixmap)
                         return
                 debug_log("preview", f"Chaturbate preview unavailable for {page_url}")
@@ -1219,7 +1212,6 @@ class SharedPreviewWorker(QThread):
                     )
                     pixmap = QPixmap.fromImage(img)
                     if not pixmap.isNull():
-                        self._pixmap_cache[page_url] = pixmap
                         self.preview_updated.emit(page_url, pixmap)
                         return
                 debug_log("preview", f"XloveCam preview unavailable for {page_url}")
@@ -1243,7 +1235,6 @@ class SharedPreviewWorker(QThread):
                     )
                     pixmap = QPixmap.fromImage(img)
                     if not pixmap.isNull():
-                        self._pixmap_cache[page_url] = pixmap
                         self.preview_updated.emit(page_url, pixmap)
                         return
                 debug_log("preview", f"MyFreeCams preview unavailable for {page_url}")
@@ -1305,7 +1296,6 @@ class SharedPreviewWorker(QThread):
                     img = QImage(stdout[:expected], W, H, W * 3, QImage.Format_RGB888)
                     px = QPixmap.fromImage(img)
                     if not px.isNull():
-                        self._pixmap_cache[page_url] = px
                         self.preview_updated.emit(page_url, px)
                         debug_log("preview", f"frame captured for {page_url}: {len(stdout)} bytes")
                     else:
@@ -5490,15 +5480,6 @@ class StreamDownloaderGUI(QMainWindow):
         self._update_download_info()
         self._process_queued_streams()
         self._settings_dialog._update_bandwidth_labels()
-
-    def _format_size(self, bytes_value: float) -> str:
-        if bytes_value >= 1024 * 1024 * 1024:
-            return f"{bytes_value / (1024 * 1024 * 1024):.2f} GB"
-        if bytes_value >= 1024 * 1024:
-            return f"{bytes_value / (1024 * 1024):.2f} MB"
-        if bytes_value >= 1024:
-            return f"{bytes_value / 1024:.2f} KB"
-        return f"{bytes_value:.0f} B"
 
     def _stream_need_mb_s(self, item: Optional[StreamItem]) -> float:
         if not item:

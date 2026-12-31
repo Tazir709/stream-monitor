@@ -4,7 +4,7 @@ This module intentionally has no Qt or application imports so site discovery can
 be used by tests and by the manager's non-GUI helpers.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from http.cookiejar import CookieJar
 import subprocess
 import time
@@ -201,16 +201,3 @@ def status_from_error(stderr: str) -> Optional[SiteStatus]:
     if "video unavailable" in stderr or "not found" in stderr:
         return SiteStatus("offline", "💤 Stream not found")
     return None
-
-
-@dataclass
-class SiteContext:
-    """Runtime configuration supplied by the application to an adapter."""
-
-    user_agent: str = ""
-    cookies: list[str] = field(default_factory=list)
-    ffmpeg_path: str = "ffmpeg"
-    ytdlp_path: str = "yt-dlp"
-    target_resolution: str = "1920x1080"
-    target_fps: int = 30
-    output_directory: Optional[str] = None
