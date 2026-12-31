@@ -6,14 +6,17 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Callable, Iterable, Optional, TypeVar
 from urllib.parse import parse_qsl, urljoin, urlsplit
 
@@ -94,6 +97,7 @@ class Track:
     skipped_segments: int = 0
     missed_segments: int = 0
     missed_duration: float = 0.0
+    live_merge: Optional[LiveMerge] = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +152,9 @@ _CAPTURE_INFO = "capture.json"
 # The CDN limits the speed of each connection, and one connection can be too
 # slow for 1080p. Fetch a few segments at once so none expire before we get them.
 _MAX_PARALLEL_SEGMENTS = 4
+# Segments waiting for FFmpeg, about 4 minutes. It only waits for that long if
+# the other track has stopped.
+_LIVE_MERGE_MAX_WAITING = 150
 # An audio step longer than this many seconds means a segment is missing.
 _AUDIO_HOLE_SECONDS = 0.1
 
@@ -614,6 +621,156 @@ def _append_chunks(
     return bytes_written
 
 
+def _can_merge_live(ffmpeg_path: str, subprocess_kwargs: Optional[dict]) -> bool:
+    """Whether FFmpeg can write an MP4 that still plays if it's cut off."""
+    try:
+        result = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-h", "muxer=mp4"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=10,
+            **(subprocess_kwargs or {}),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return b"hybrid_fragmented" in result.stdout
+
+
+class LiveMerge:
+    """Merges the tracks into the final file while they are downloading.
+
+    FFmpeg reads each track from its own connection to this app, because Windows
+    has no named pipes. If the app dies, the connections close and FFmpeg still
+    finishes the file.
+    """
+
+    def __init__(
+        self,
+        tracks: list[Track],
+        output: Path,
+        *,
+        ffmpeg_path: str,
+        log_path: Path,
+        subprocess_kwargs: Optional[dict] = None,
+    ):
+        self._log_path = log_path
+        self._subprocess_kwargs = subprocess_kwargs or {}
+        self._waiting = {track.kind: SimpleQueue() for track in tracks}
+        self._process: Optional[subprocess.Popen] = None
+        self._start_lock = threading.Lock()
+        self._feeders: list[threading.Thread] = []
+        self._servers = servers = [socket.create_server(("127.0.0.1", 0)) for _ in tracks]
+        command = [
+            ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-copyts",  # See _mux_tracks().
+        ]
+        for server in servers:
+            port = server.getsockname()[1]
+            command.extend(["-f", "mp4", "-i", f"tcp://127.0.0.1:{port}"])
+        kinds = list(self._waiting)
+        if len(kinds) == 1:
+            command.extend(["-map", "0"])
+        else:
+            command.extend([
+                "-map", f"{kinds.index('video')}:v:0",
+                "-map", f"{kinds.index('audio')}:a:0",
+            ])
+        command.extend([
+            "-c", "copy",
+            "-avoid_negative_ts", "make_zero",
+            # Without delay_moov, a track that starts later than the other one
+            # gets a long first packet instead of its delay.
+            "-movflags", "+hybrid_fragmented+frag_keyframe+delay_moov",
+            *_SAME_TIMESCALE,
+            str(output),
+        ])
+        self._command = command
+
+    def _start(self) -> None:
+        with self._start_lock:
+            if self._process:
+                return
+            with self._log_path.open("wb") as log_file:
+                self._process = subprocess.Popen(
+                    self._command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=log_file,
+                    **self._subprocess_kwargs,
+                )
+            self._feeders = [
+                threading.Thread(target=self._feed, args=(server, kind), daemon=True)
+                for server, kind in zip(self._servers, self._waiting)
+            ]
+            for feeder in self._feeders:
+                feeder.start()
+
+    def _feed(self, server: socket.socket, kind: str) -> None:
+        try:
+            with server:
+                server.settimeout(1)
+                while True:
+                    try:
+                        connection, _ = server.accept()
+                        break
+                    except TimeoutError:
+                        if self._process.poll() is not None:
+                            return
+            with connection:
+                connection.settimeout(None)
+                while (data := self._waiting[kind].get()) is not None:
+                    connection.sendall(data)
+        except OSError as exc:
+            # FFmpeg stopped. The next write() or finish() reports it.
+            debug_exception("Chaturbate", f"could not pass on {kind}", exc)
+
+    def write_header(self, kind: str, data: bytes) -> None:
+        self._waiting[kind].put(data)
+
+    def write(self, kind: str, data: bytes) -> None:
+        # Not any sooner, because FFmpeg replaces the output file. There may be
+        # an older one with that name, and nothing to record.
+        self._start()
+        if self._process.poll() is not None:
+            raise RuntimeError(f"FFmpeg stopped while recording: {self._errors()}")
+        if self._waiting[kind].qsize() >= _LIVE_MERGE_MAX_WAITING:
+            raise RuntimeError(f"FFmpeg stopped taking in {kind}")
+        self._waiting[kind].put(data)
+
+    def finish(self) -> None:
+        """Let FFmpeg save what it was given. Can be called again."""
+        if not self._process:
+            for server in self._servers:
+                server.close()
+            return
+        for waiting in self._waiting.values():
+            waiting.put(None)
+        self._process.wait()
+        for feeder in self._feeders:
+            feeder.join()
+        if self._process.returncode != 0:
+            raise RuntimeError(
+                f"FFmpeg failed (exit {self._process.returncode}): {self._errors()}"
+            )
+
+    def _errors(self) -> str:
+        try:
+            text = self._log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "no details"
+        return text.strip()[-1200:] or "no details"
+
+
+def _save_data(track: Track, data: bytes, *, description: str) -> int:
+    if track.live_merge:
+        track.live_merge.write(track.kind, data)
+        if track.segment_count:
+            return len(data)
+        # Also keep the first segment, to read the video format from.
+    return _append_chunks([data], track.fragment_path, description=description)
+
+
 def _update_track(
     track: Track,
     *,
@@ -660,6 +817,10 @@ def _update_track(
             description=f"{track.kind} init segment",
             impersonate=impersonate,
         )
+        if track.live_merge:
+            track.live_merge.write_header(
+                track.kind, track.fragment_path.read_bytes()
+            )
         track.bytes_written += size
         track.initialized = True
         for segment in segments[:-initial_segments]:
@@ -762,10 +923,8 @@ def _write_segments(track: Track, *, finish: bool = False) -> None:
             track.missed_segments += track.skipped_segments
             track.missed_duration += track.skipped_segments * segment.duration
             track.skipped_segments = 0
-        track.bytes_written += _append_chunks(
-            [data],
-            track.fragment_path,
-            description=f"{track.kind} media segment",
+        track.bytes_written += _save_data(
+            track, data, description=f"{track.kind} media segment"
         )
         track.segment_count += 1
         track.duration_written += segment.duration
@@ -806,6 +965,41 @@ def _audio_has_holes(
         not 0 <= later - earlier <= _AUDIO_HOLE_SECONDS
         for earlier, later in zip(times, times[1:])
     )
+
+
+def _fill_audio_holes(
+    output: Path,
+    *,
+    ffmpeg_path: str,
+    ffprobe_path: str,
+    subprocess_kwargs: Optional[dict],
+    on_log: Callable[[str], None],
+) -> None:
+    """Do for a finished recording what _mux_tracks() does while merging."""
+    if not _audio_has_holes(
+        output, ffprobe_path=ffprobe_path, subprocess_kwargs=subprocess_kwargs
+    ):
+        return
+    on_log("Filling holes in the audio with FFmpeg...")
+    filled = output.with_name(f"{output.stem}.filled{output.suffix}")
+    try:
+        _mux_tracks(
+            [Track("video", "", output), Track("audio", "", output)],
+            filled,
+            ffmpeg_path=ffmpeg_path,
+            ffprobe_path=ffprobe_path,
+            subprocess_kwargs=subprocess_kwargs,
+        )
+        filled.replace(output)
+    except (OSError, RuntimeError) as exc:
+        filled.unlink(missing_ok=True)
+        debug_exception("Chaturbate", "could not fill holes in the audio", exc)
+        on_log("Could not fill the holes, so the recording was left as it is")
+
+
+# Firefox gets the start delay of a track wrong, by many times over, unless the
+# file and its tracks use the same timescale. 48000 is the audio's.
+_SAME_TIMESCALE = ["-video_track_timescale", "48000", "-movie_timescale", "48000"]
 
 
 def _mux_tracks(
@@ -857,9 +1051,6 @@ def _mux_tracks(
         "-avoid_negative_ts", "make_zero",
         "-movflags", "+faststart",
     ])
-    # Firefox gets the start delay of a track wrong, by many times over, unless
-    # the file and its tracks use the same timescale. 48000 is the audio's.
-    same_timescale = ["-video_track_timescale", "48000", "-movie_timescale", "48000"]
 
     def run_ffmpeg(options: list[str]) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -871,7 +1062,7 @@ def _mux_tracks(
         )
 
     try:
-        result = run_ffmpeg(same_timescale)
+        result = run_ffmpeg(_SAME_TIMESCALE)
         if result.returncode != 0 and b"movie_timescale" in result.stderr:
             debug_log("Chaturbate", "FFmpeg is too old for -movie_timescale")
             result = run_ffmpeg([])
@@ -1169,6 +1360,7 @@ class ChaturbateSiteAdapter:
         max_duration_seconds: int = 0,
         target_size_mb: int = 0,
         subprocess_kwargs: Optional[dict] = None,
+        merge_while_recording: bool = False,
     ) -> ChaturbateDownloadResult:
         def log(message: str) -> None:
             debug_log("Chaturbate", message)
@@ -1218,13 +1410,25 @@ class ChaturbateSiteAdapter:
 
         output = Path(output_file)
         output.parent.mkdir(parents=True, exist_ok=True)
-        temp_dir = Path(
-            tempfile.mkdtemp(prefix=_CAPTURE_PREFIX, dir=str(output.parent))
-        )
-        _write_capture_info(temp_dir, output)
+        if merge_while_recording and not _can_merge_live(
+            ffmpeg_path, subprocess_kwargs
+        ):
+            merge_while_recording = False
+            log("This FFmpeg can't merge while recording; merging at the end instead")
+        kinds = {kind for kind, _ in entries}
+        if len(kinds) > 1 and kinds != {"video", "audio"}:
+            merge_while_recording = False  # _mux_tracks() reports the problem.
+        if merge_while_recording:
+            temp_dir = Path(tempfile.mkdtemp(prefix="chaturbate_live_"))
+        else:
+            temp_dir = Path(
+                tempfile.mkdtemp(prefix=_CAPTURE_PREFIX, dir=str(output.parent))
+            )
+            _write_capture_info(temp_dir, output)
         # Only set once the raw tracks are no longer needed, so that a failed
         # merge or an unexpected error never deletes the recording.
-        discard_capture = False
+        discard_capture = merge_while_recording
+        live_merge: Optional[LiveMerge] = None
         # Kept for the whole recording, so each thread can reuse its connection.
         track_pool = ThreadPoolExecutor(max_workers=len(entries))
         segment_pools = {
@@ -1237,6 +1441,16 @@ class ChaturbateSiteAdapter:
                 Track(kind, playlist, temp_dir / f"{kind}_fragments.mp4")
                 for kind, playlist in entries
             ]
+            if merge_while_recording:
+                live_merge = LiveMerge(
+                    tracks,
+                    output,
+                    ffmpeg_path=ffmpeg_path,
+                    log_path=temp_dir / "ffmpeg.log",
+                    subprocess_kwargs=subprocess_kwargs,
+                )
+                for track in tracks:
+                    track.live_merge = live_merge
 
             def update_track(track: Track) -> None:
                 _update_track(
@@ -1383,6 +1597,14 @@ class ChaturbateSiteAdapter:
             if missed:
                 log(f"Could not download about {' and '.join(missed)} in time")
 
+            if live_merge:
+                try:
+                    live_merge.finish()
+                except RuntimeError as exc:
+                    if any(track.segment_count for track in tracks):
+                        failure = failure or str(exc)
+                    debug_exception("Chaturbate", "merging while recording failed", exc)
+
             if not any(track.segment_count for track in tracks):
                 discard_capture = True
                 if stopped:
@@ -1401,15 +1623,25 @@ class ChaturbateSiteAdapter:
                 )
 
             try:
-                log("Muxing downloaded LL-HLS fragments with FFmpeg...")
-                _mux_tracks(
-                    tracks,
-                    output,
-                    ffmpeg_path=ffmpeg_path,
-                    ffprobe_path=ffprobe_path,
-                    subprocess_kwargs=subprocess_kwargs,
-                )
-                discard_capture = True
+                if live_merge:
+                    if len(tracks) > 1 and output.is_file():
+                        _fill_audio_holes(
+                            output,
+                            ffmpeg_path=ffmpeg_path,
+                            ffprobe_path=ffprobe_path,
+                            subprocess_kwargs=subprocess_kwargs,
+                            on_log=log,
+                        )
+                else:
+                    log("Muxing downloaded LL-HLS fragments with FFmpeg...")
+                    _mux_tracks(
+                        tracks,
+                        output,
+                        ffmpeg_path=ffmpeg_path,
+                        ffprobe_path=ffprobe_path,
+                        subprocess_kwargs=subprocess_kwargs,
+                    )
+                    discard_capture = True
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 debug_exception("Chaturbate", "fragment muxing failed", exc)
                 return ChaturbateDownloadResult(
@@ -1418,6 +1650,11 @@ class ChaturbateSiteAdapter:
         finally:
             for pool in (track_pool, *segment_pools.values()):
                 pool.shutdown()
+            if live_merge:
+                try:
+                    live_merge.finish()
+                except RuntimeError:
+                    pass  # Already reported above.
             if transport.session:
                 transport.session.close()
             if discard_capture:

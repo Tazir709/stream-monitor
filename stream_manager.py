@@ -287,6 +287,7 @@ _LEGACY_NESTED_DEFAULT_FILENAME_TEMPLATE = "{username}/{username} {date} {time}"
 MAX_DOWNLOAD_RESOLUTION = "1920x1080" # 3840x2160, 1920x1080, 1280x720, 960x540, 640x360
 MAX_DOWNLOAD_FPS = 30 # 60 or 30
 SPLIT_BY_FILESIZE_ENABLED = False
+MERGE_WHILE_RECORDING = False  # Chaturbate only
 SPLIT_FILESIZE_MB = 500
 SPLIT_FILESIZE_MODE = "during"
 _SPLIT_FILESIZE_MODES = {
@@ -1867,7 +1868,10 @@ class DownloadWorker(QThread):
 
         def wrapped_log(message: str) -> None:
             debug_log("download", f"Chaturbate {self.username}: {message}")
-            if "Muxing downloaded LL-HLS fragments" in message:
+            if (
+                "Muxing downloaded LL-HLS fragments" in message
+                or "Filling holes in the audio" in message
+            ):
                 self.is_remuxing = True
                 self.remuxing_signal.emit(self.stream_url, True)
             self.log_signal.emit(self.username, message)
@@ -1897,6 +1901,7 @@ class DownloadWorker(QThread):
             max_duration_seconds=max_duration_seconds,
             target_size_mb=target_size_mb,
             subprocess_kwargs=_subprocess_kwargs(),
+            merge_while_recording=MERGE_WHILE_RECORDING,
         )
         self.is_remuxing = False
         self.remuxing_signal.emit(self.stream_url, False)
@@ -3192,6 +3197,7 @@ def save_streams(stream_items: dict) -> None:
             "filename_template": FILENAME_TEMPLATE,
             "max_resolution": MAX_DOWNLOAD_RESOLUTION,
             "max_fps": MAX_DOWNLOAD_FPS,
+            "merge_while_recording": MERGE_WHILE_RECORDING,
             "split_by_filesize": SPLIT_BY_FILESIZE_ENABLED,
             "split_filesize_mb": SPLIT_FILESIZE_MB,
             "split_filesize_mode": SPLIT_FILESIZE_MODE,
@@ -3529,6 +3535,18 @@ class SettingsDialog(QDialog):
         split_hint.setStyleSheet("color: #888; font-size: 11px;")
         recording_form.addRow("", split_hint)
 
+        self.merge_live_check = QCheckBox("Merge while recording")
+        recording_form.addRow("Chaturbate:", self.merge_live_check)
+        merge_live_hint = QLabel(
+            "Saves straight to the final file, so there is almost no wait at the end and "
+            "no extra disk space is needed for the merge. If some audio couldn't be "
+            "downloaded, the file is still processed once more at the end. Applies to "
+            "new recordings, and needs a recent version of FFmpeg."
+        )
+        merge_live_hint.setWordWrap(True)
+        merge_live_hint.setStyleSheet("color: #888; font-size: 11px;")
+        recording_form.addRow("", merge_live_hint)
+
         # ── Auto-restart short-download protection ──
         self.auto_timeout_value_combo = QComboBox()
         self.auto_timeout_value_combo.addItems(_AUTO_TIMEOUT_VALUE_CHOICES)
@@ -3711,6 +3729,7 @@ class SettingsDialog(QDialog):
         self.resolution_combo.currentTextChanged.connect(self._on_resolution_changed)
         self.fps_combo.currentTextChanged.connect(self._on_fps_changed)
         self.split_enabled_check.toggled.connect(self._on_split_enabled_changed)
+        self.merge_live_check.toggled.connect(self._on_merge_live_changed)
         self.split_mode_combo.currentTextChanged.connect(self._on_split_mode_changed)
         self.split_size_combo.currentTextChanged.connect(self._on_split_size_changed)
         self.auto_timeout_value_combo.currentTextChanged.connect(self._on_auto_timeout_changed)
@@ -3802,6 +3821,7 @@ class SettingsDialog(QDialog):
         if str(MAX_DOWNLOAD_FPS) in _FPS_CHOICES:
             self.fps_combo.setCurrentText(str(MAX_DOWNLOAD_FPS))
         self.split_enabled_check.setChecked(SPLIT_BY_FILESIZE_ENABLED)
+        self.merge_live_check.setChecked(MERGE_WHILE_RECORDING)
         mode_label = next(
             (label for label, mode in _SPLIT_FILESIZE_MODES.items() if mode == SPLIT_FILESIZE_MODE),
             "Split during recording",
@@ -3936,6 +3956,11 @@ class SettingsDialog(QDialog):
         SPLIT_BY_FILESIZE_ENABLED = bool(enabled)
         self.split_mode_combo.setEnabled(SPLIT_BY_FILESIZE_ENABLED)
         self.split_size_combo.setEnabled(SPLIT_BY_FILESIZE_ENABLED)
+        self.settings_changed.emit()
+
+    def _on_merge_live_changed(self, enabled: bool):
+        global MERGE_WHILE_RECORDING
+        MERGE_WHILE_RECORDING = bool(enabled)
         self.settings_changed.emit()
 
     def _on_split_mode_changed(self, label: str):
@@ -4431,6 +4456,10 @@ class StreamDownloaderGUI(QMainWindow):
             global SPLIT_BY_FILESIZE_ENABLED
             SPLIT_BY_FILESIZE_ENABLED = saved_split_enabled
             self._settings_dialog.split_enabled_check.setChecked(saved_split_enabled)
+
+        saved_merge_live = settings.get("merge_while_recording")
+        if isinstance(saved_merge_live, bool):
+            self._settings_dialog.merge_live_check.setChecked(saved_merge_live)
 
         saved_split_size = settings.get("split_filesize_mb")
         try:
