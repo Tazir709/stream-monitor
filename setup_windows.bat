@@ -28,7 +28,7 @@ if errorlevel 1 (
 )
 
 python -m pip install --upgrade pip
-python -m pip install PySide6 psutil requests "yt-dlp>=2026.12.6" "curl_cffi>=0.17.1"
+python -m pip install PySide6 psutil requests "yt-dlp[curl-cffi]>=2026.12.6" "curl_cffi>=0.17.1"
 if errorlevel 1 (
     echo [ERROR] Dependency install failed. See the output above.
     goto :error
