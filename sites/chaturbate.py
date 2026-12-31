@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from collections import deque
@@ -16,8 +14,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
-from types import ModuleType
-from typing import TYPE_CHECKING, Callable, Iterable, Optional, TypeVar
+from typing import Callable, Iterable, Optional, TypeVar
 from urllib.parse import parse_qsl, urljoin, urlsplit
 
 from .base import (
@@ -29,97 +26,22 @@ from .base import (
     run_ytdlp_status_check,
 )
 
-if TYPE_CHECKING:
-    from curl_cffi import Curl, CurlHttpVersion, requests
-    from curl_cffi.requests import Response as CurlResponse
-    from curl_cffi.requests import Session as CurlSession
-else:
-    Curl = object
-    CurlHttpVersion = object
-    requests = object
-    CurlResponse = object
-    CurlSession = object
+_CURL_CFFI_ERROR = ""
+try:
+    from curl_cffi import CurlHttpVersion, requests
+    from curl_cffi import __version__ as _CURL_CFFI_VERSION
+    from curl_cffi.requests.exceptions import HTTPError, RequestException
+except ImportError as exc:
+    _CURL_CFFI_ERROR = str(exc)
+
+    class RequestException(Exception):
+        """Stand-in, so the rest of this module still loads."""
+
+    class HTTPError(RequestException):
+        """Stand-in, so the rest of this module still loads."""
 
 
-_PROJECT_VENV = Path(__file__).resolve().parents[1] / "Stream_Venv"
-
-
-def _venv_site_packages(root: Path) -> list[Path]:
-    version = f"{sys.version_info.major}.{sys.version_info.minor}"
-    paths = [
-        root / "Lib" / "site-packages",
-        root / "lib" / f"python{version}" / "site-packages",
-        root / "lib64" / f"python{version}" / "site-packages",
-    ]
-    return paths
-
-
-_CURL_CFFI_IMPORT_ERROR = ""
 _RetryResult = TypeVar("_RetryResult")
-
-
-def _try_import_curl_cffi() -> ModuleType | None:
-    global _CURL_CFFI_IMPORT_ERROR
-    try:
-        return importlib.import_module("curl_cffi")
-    except ModuleNotFoundError as exc:
-        if exc.name != "curl_cffi":
-            _CURL_CFFI_IMPORT_ERROR = str(exc)
-        return None
-    except ImportError as exc:
-        _CURL_CFFI_IMPORT_ERROR = str(exc)
-        return None
-
-
-def _import_curl_cffi_from_paths(paths: list[Path]) -> ModuleType | None:
-    global _CURL_CFFI_IMPORT_ERROR
-    for path in paths:
-        if not path.is_dir():
-            continue
-        path_string = str(path)
-        added_to_path = path_string not in sys.path
-        if added_to_path:
-            sys.path.insert(0, path_string)
-        try:
-            module = importlib.import_module("curl_cffi")
-        except ModuleNotFoundError as exc:
-            if added_to_path:
-                sys.path.remove(path_string)
-            if exc.name != "curl_cffi":
-                _CURL_CFFI_IMPORT_ERROR = str(exc)
-        except ImportError as exc:
-            if added_to_path:
-                sys.path.remove(path_string)
-            _CURL_CFFI_IMPORT_ERROR = str(exc)
-        else:
-            return module
-    return None
-
-
-def _load_bundled_curl_cffi() -> ModuleType | None:
-    running_in_bundled_venv = Path(sys.prefix).resolve() == _PROJECT_VENV.resolve()
-
-    if running_in_bundled_venv:
-        module = _try_import_curl_cffi()
-        if module is not None and Path(
-            getattr(module, "__file__", "")
-        ).resolve().is_relative_to(_PROJECT_VENV.resolve()):
-            return module
-        if module is not None:
-            _CURL_CFFI_IMPORT_ERROR = (
-                "curl_cffi was not loaded from the project virtual environment"
-            )
-
-    module = _import_curl_cffi_from_paths(_venv_site_packages(_PROJECT_VENV))
-    if module and Path(
-        getattr(module, "__file__", "")
-    ).resolve().is_relative_to(_PROJECT_VENV.resolve()):
-        return module
-    if module:
-        _CURL_CFFI_IMPORT_ERROR = (
-            "curl_cffi was not loaded from the project virtual environment"
-        )
-    return None
 
 
 ORIGIN = "https://chaturbate.com"
@@ -128,87 +50,6 @@ DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) "
     "Gecko/20100101 Firefox/160.0"
 )
-_curl_cffi = _load_bundled_curl_cffi()
-CURL = getattr(_curl_cffi, "Curl", None) if _curl_cffi else None
-CURL_HTTP_VERSION = (
-    getattr(_curl_cffi, "CurlHttpVersion", None) if _curl_cffi else None
-)
-requests = getattr(_curl_cffi, "requests", None) if _curl_cffi else None
-
-
-class _NoCurlCffiRequestException(Exception):
-    pass
-
-
-CURL_REQUEST_HTTP_ERROR: type[BaseException] = _NoCurlCffiRequestException
-_CURL_CFFI_REQUEST_EXCEPTION: type[BaseException] = _NoCurlCffiRequestException
-if _curl_cffi:
-    try:
-        _curl_cffi_exceptions = importlib.import_module(
-            "curl_cffi.requests.exceptions"
-        )
-        CURL_REQUEST_HTTP_ERROR = getattr(_curl_cffi_exceptions, "HTTPError")
-        _CURL_CFFI_REQUEST_EXCEPTION = getattr(
-            _curl_cffi_exceptions, "RequestException"
-        )
-    except (AttributeError, ImportError) as exc:
-        _CURL_CFFI_IMPORT_ERROR = str(exc)
-        _curl_cffi = None
-        CURL = None
-        CURL_HTTP_VERSION = None
-        requests = None
-
-if _curl_cffi and any(
-    component is None
-    for component in (
-        CURL,
-        CURL_HTTP_VERSION,
-        requests,
-        CURL_REQUEST_HTTP_ERROR,
-        _CURL_CFFI_REQUEST_EXCEPTION,
-    )
-):
-    _CURL_CFFI_IMPORT_ERROR = "curl_cffi is missing its HTTP/2 request API"
-    _curl_cffi = None
-    CURL = None
-    CURL_HTTP_VERSION = None
-    requests = None
-
-CURL_CFFI_BUNDLED = bool(
-    _curl_cffi
-    and Path(getattr(_curl_cffi, "__file__", "")).resolve().is_relative_to(
-        _PROJECT_VENV.resolve()
-    )
-)
-CURL_CFFI_VERSION = getattr(_curl_cffi, "__version__", "unknown")
-CURL_CFFI_VERSION_TEXT = "not installed in the project virtual environment"
-CURL_CFFI_HTTP2_AVAILABLE = False
-CURL_CFFI_HTTP3_AVAILABLE = False
-CURL_CFFI_HTTP_VERSION = None
-if CURL_CFFI_BUNDLED:
-    try:
-        curl = CURL()
-        try:
-            curl_version_info = curl.version()
-        finally:
-            curl.close()
-    except (ImportError, OSError, RuntimeError) as exc:
-        CURL_CFFI_VERSION_TEXT = f"unavailable ({exc})"
-    else:
-        if isinstance(curl_version_info, bytes):
-            CURL_CFFI_VERSION_TEXT = curl_version_info.decode("utf-8", "replace")
-        else:
-            CURL_CFFI_VERSION_TEXT = str(curl_version_info)
-        curl_features = CURL_CFFI_VERSION_TEXT.lower()
-        CURL_CFFI_HTTP2_AVAILABLE = (
-            "nghttp2/" in curl_features
-            and getattr(CURL_HTTP_VERSION, "V2TLS", None) is not None
-        )
-        CURL_CFFI_HTTP3_AVAILABLE = (
-            "ngtcp2/" in curl_features and "nghttp3/" in curl_features
-        ) or "quiche/" in curl_features or "msh3/" in curl_features
-        if CURL_CFFI_HTTP2_AVAILABLE:
-            CURL_CFFI_HTTP_VERSION = CURL_HTTP_VERSION.V2TLS
 
 _CURL_CFFI_BROWSER_ALIASES = {
     "brave": "chrome",
@@ -289,7 +130,7 @@ class ChaturbateHTTPTransport:
     available: bool
     message: str
     # Keeps connections open between requests while recording.
-    session: Optional[CurlSession] = field(default=None, repr=False, compare=False)
+    session: Optional[requests.Session] = field(default=None, repr=False, compare=False)
 
 
 class StreamEnded(RuntimeError):
@@ -432,37 +273,18 @@ def _curl_cffi_impersonation_browser(browser: str) -> str:
 
 
 def resolve_chaturbate_transport() -> ChaturbateHTTPTransport:
-    if CURL_CFFI_BUNDLED and CURL_CFFI_HTTP2_AVAILABLE:
+    if _CURL_CFFI_ERROR:
         return ChaturbateHTTPTransport(
-            available=True,
+            available=False,
             message=(
-                f"Chaturbate HTTP transport: bundled curl_cffi {CURL_CFFI_VERSION}; "
-                "HTTP/1.1 available, HTTP/2 available, "
-                f"HTTP/3 {'available' if CURL_CFFI_HTTP3_AVAILABLE else 'unavailable'}"
+                "⚠ Chaturbate previews and downloads need curl_cffi, which could "
+                f"not be loaded: {_CURL_CFFI_ERROR}. Run setup.sh or "
+                "setup_windows.bat to install it."
             ),
         )
-
-    if CURL_CFFI_BUNDLED and _CURL_CFFI_IMPORT_ERROR:
-        reason = f"bundled curl_cffi could not initialize: {_CURL_CFFI_IMPORT_ERROR}"
-    elif CURL_CFFI_BUNDLED and CURL_CFFI_VERSION_TEXT.startswith("unavailable"):
-        reason = f"bundled curl_cffi could not initialize: {CURL_CFFI_VERSION_TEXT}"
-    elif CURL_CFFI_BUNDLED:
-        reason = (
-            "bundled curl_cffi: HTTP/1.1 available, HTTP/2 unavailable, "
-            f"HTTP/3 {'available' if CURL_CFFI_HTTP3_AVAILABLE else 'unavailable'}"
-        )
-    elif _CURL_CFFI_IMPORT_ERROR:
-        reason = f"bundled curl_cffi could not be loaded: {_CURL_CFFI_IMPORT_ERROR}"
-    else:
-        reason = "bundled curl_cffi is unavailable"
-
     return ChaturbateHTTPTransport(
-        available=False,
-        message=(
-            "⚠ Chaturbate previews and downloads need an HTTP/2-capable client. "
-            f"{reason}. Run setup.sh or setup_windows.bat to install bundled "
-            "curl_cffi."
-        ),
+        available=True,
+        message=f"Chaturbate HTTP transport: curl_cffi {_CURL_CFFI_VERSION}",
     )
 
 
@@ -510,7 +332,7 @@ def _retry_chaturbate_request(
             if exc.status in (404, 410) and attempt >= missing_max_attempts:
                 raise
             last_error = exc
-        except _CURL_CFFI_REQUEST_EXCEPTION as exc:
+        except RequestException as exc:
             debug_log(
                 "Chaturbate",
                 f"{description} request failed without an HTTP status: "
@@ -552,10 +374,8 @@ def _request(
     impersonate: str,
     timeout: float = 20,
     stream: bool = False,
-    session: Optional[CurlSession] = None,
-) -> CurlResponse:
-    if not CURL_CFFI_HTTP2_AVAILABLE or requests is None:
-        raise RuntimeError("Bundled curl_cffi HTTP/2 transport is unavailable")
+    session: Optional[requests.Session] = None,
+) -> requests.Response:
     headers = {
         "User-Agent": user_agent or DEFAULT_USER_AGENT,
         "Origin": ORIGIN,
@@ -565,21 +385,21 @@ def _request(
     browser_fingerprint = _curl_cffi_impersonation_browser(impersonate)
     debug_log(
         "Chaturbate",
-        f"Requesting {description} via bundled curl_cffi "
+        f"Requesting {description} via curl_cffi "
         f"impersonating {browser_fingerprint}",
     )
     response = (session or requests).get(
         url,
         headers=headers,
         allow_redirects=True,
-        http_version=CURL_CFFI_HTTP_VERSION,
+        http_version=CurlHttpVersion.V2TLS,
         impersonate=browser_fingerprint,
         timeout=timeout,
         stream=stream,
     )
     try:
         response.raise_for_status()
-    except CURL_REQUEST_HTTP_ERROR as exc:
+    except HTTPError as exc:
         server_header = response.headers.get("server")
         x_reason_header = response.headers.get("x-reason")
         response.close()
@@ -859,7 +679,7 @@ def _update_track(
             if exc.status == 403:
                 raise
             error: BaseException = exc
-        except _CURL_CFFI_REQUEST_EXCEPTION as exc:
+        except RequestException as exc:
             error = exc
         # One bad segment shouldn't end the recording.
         debug_log(
