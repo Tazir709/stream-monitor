@@ -278,7 +278,6 @@ BROWSER = ""
 BROWSER_DISPLAY = ""  # "Floorp"/"Zen"/"LibreWolf" when a fork preset is active, else derived from BROWSER directly
 COOKIES_FILE = ""  # optional exported-cookies.txt fallback for Chromium browsers on Windows
 USER_AGENT = ""
-CHATURBATE_CURL_PATH = ""
 DOWNLOAD_OUTPUT = "Downloads" # Folder downloads are saved to. Settable from the Settings dialog; persisted across sessions.
 SECONDARY_DOWNLOAD_ENABLED = False
 SECONDARY_DOWNLOAD_OUTPUT = ""
@@ -1221,7 +1220,6 @@ class SharedPreviewWorker(QThread):
                     cookie_args=get_cookie_args(),
                     format_selector=get_download_format_selector(),
                     subprocess_kwargs=_subprocess_kwargs(),
-                    system_curl_path=CHATURBATE_CURL_PATH,
                 )
                 if frame_data:
                     image_bytes, width, height = frame_data
@@ -1937,7 +1935,6 @@ class DownloadWorker(QThread):
             max_duration_seconds=max_duration_seconds,
             target_size_mb=target_size_mb,
             subprocess_kwargs=_subprocess_kwargs(),
-            system_curl_path=CHATURBATE_CURL_PATH,
         )
         self.is_remuxing = False
         self.remuxing_signal.emit(self.stream_url, False)
@@ -3226,7 +3223,6 @@ def save_streams(stream_items: dict) -> None:
     payload = {
         "settings": {
             "user_agent": USER_AGENT,
-            "chaturbate_curl_path": CHATURBATE_CURL_PATH,
             "debug_logging_enabled": DEBUG_LOGGING_ENABLED,
             "output_folder": DOWNLOAD_OUTPUT,
             "secondary_download_enabled": SECONDARY_DOWNLOAD_ENABLED,
@@ -3691,31 +3687,6 @@ class SettingsDialog(QDialog):
         ua_hint.setStyleSheet("color: #888; font-size: 11px;")
         browser_form.addRow("", ua_hint)
 
-        self.chaturbate_curl_path_input = QLineEdit()
-        self.chaturbate_curl_path_input.setPlaceholderText(
-            "Auto-detect an HTTP/2-enabled curl from PATH"
-        )
-        self.chaturbate_curl_path_input.setToolTip(
-            "Fallback for Chaturbate previews and downloads if bundled curl_cffi "
-            "fails after retries. Bundled curl_cffi uses the selected browser's TLS "
-            "fingerprint. Leave blank to search PATH."
-        )
-        self.chaturbate_curl_browse_btn = QPushButton("Browse…")
-        self.chaturbate_curl_browse_btn.clicked.connect(
-            self._browse_chaturbate_curl
-        )
-        chaturbate_curl_row = QHBoxLayout()
-        chaturbate_curl_row.addWidget(self.chaturbate_curl_path_input)
-        chaturbate_curl_row.addWidget(self.chaturbate_curl_browse_btn)
-        browser_form.addRow("Chaturbate system curl:", chaturbate_curl_row)
-        chaturbate_curl_hint = QLabel(
-            "Fallback only; the executable must include HTTP/2 support. "
-            "Leave blank to auto-detect curl on PATH."
-        )
-        chaturbate_curl_hint.setWordWrap(True)
-        chaturbate_curl_hint.setStyleSheet("color: #888; font-size: 11px;")
-        browser_form.addRow("", chaturbate_curl_hint)
-
         # ── Download Bandwidth ──
         self.download_speed_test_btn = QPushButton("Test Download Speed")
         self.download_speed_test_btn.clicked.connect(self._run_download_speed_test)
@@ -3792,9 +3763,6 @@ class SettingsDialog(QDialog):
         self.browser_combo.currentTextChanged.connect(self._on_cookie_source_changed)
         self.firefox_variant_combo.currentTextChanged.connect(self._on_firefox_variant_changed)
         self.user_agent_input.textChanged.connect(self._on_user_agent_changed)
-        self.chaturbate_curl_path_input.textChanged.connect(
-            self._on_chaturbate_curl_path_changed
-        )
 
         self._update_bandwidth_labels()
 
@@ -3912,7 +3880,6 @@ class SettingsDialog(QDialog):
         self.cooldown_custom_spin.setVisible(c_value == "Custom")
         self.cooldown_custom_spin.setEnabled(not is_cooldown_off)
         self.user_agent_input.setText(USER_AGENT)
-        self.chaturbate_curl_path_input.setText(CHATURBATE_CURL_PATH)
         browser, _, path = BROWSER.partition(":")
         if browser == "firefox":
             self.browser_combo.setCurrentText("Firefox-based")
@@ -4067,16 +4034,6 @@ class SettingsDialog(QDialog):
         )
         if folder:
             self.out_input.setText(folder)
-
-    def _browse_chaturbate_curl(self):
-        path, _ = QFileDialog.getOpenFileName(
-            None,
-            "Choose an HTTP/2-enabled curl executable",
-            self.chaturbate_curl_path_input.text() or os.path.expanduser("~"),
-            "curl executable (curl, curl.exe);;All files (*)",
-        )
-        if path:
-            self.chaturbate_curl_path_input.setText(path)
 
     def _set_cookie_path(self, path: str):
         """Drives the single Browse button's display: shows "Browse…" when
@@ -4235,11 +4192,6 @@ class SettingsDialog(QDialog):
     def _on_user_agent_changed(self, text: str):
         global USER_AGENT
         USER_AGENT = text.strip()
-        self.settings_changed.emit()
-
-    def _on_chaturbate_curl_path_changed(self, text: str):
-        global CHATURBATE_CURL_PATH
-        CHATURBATE_CURL_PATH = text.strip()
         self.settings_changed.emit()
 
     def _on_download_bandwidth_toggled(self, checked: bool):
@@ -4413,9 +4365,7 @@ class StreamDownloaderGUI(QMainWindow):
                 "#ffb74d",
             )
 
-        chaturbate_transport = resolve_chaturbate_transport(
-            CHATURBATE_CURL_PATH, _subprocess_kwargs()
-        )
+        chaturbate_transport = resolve_chaturbate_transport()
         self._log_msg(
             chaturbate_transport.message,
             "#7ae8a6" if chaturbate_transport.available else "#ffb74d",
@@ -4436,20 +4386,10 @@ class StreamDownloaderGUI(QMainWindow):
         global SECONDARY_DOWNLOAD_ENABLED, SECONDARY_DOWNLOAD_OUTPUT
         global MINIMUM_FREE_SPACE_GB, FILENAME_TEMPLATE
         global DEBUG_LOGGING_ENABLED
-        global CHATURBATE_CURL_PATH
         saved = load_saved_streams()
         if not saved:
             return
         settings = saved.get("settings", {})
-
-        saved_chaturbate_curl_path = settings.get("chaturbate_curl_path")
-        if isinstance(saved_chaturbate_curl_path, str):
-            CHATURBATE_CURL_PATH = saved_chaturbate_curl_path.strip()
-            self._settings_dialog.chaturbate_curl_path_input.blockSignals(True)
-            self._settings_dialog.chaturbate_curl_path_input.setText(
-                CHATURBATE_CURL_PATH
-            )
-            self._settings_dialog.chaturbate_curl_path_input.blockSignals(False)
 
         saved_debug_logging = settings.get("debug_logging_enabled")
         if isinstance(saved_debug_logging, bool):
