@@ -3220,8 +3220,16 @@ def load_saved_streams() -> dict:
             return {"streams": streams, "settings": settings}
     except FileNotFoundError:
         debug_log("settings", "no saved settings file found; using defaults")
-    except (json.JSONDecodeError, KeyError) as exc:
+    except (ValueError, KeyError) as exc:
         debug_exception("settings", "saved settings could not be parsed", exc)
+        # The next save replaces the file, so keep what is left of it.
+        damaged_copy = f"{SAVE_FILE}.damaged"
+        try:
+            shutil.copyfile(SAVE_FILE, damaged_copy)
+        except OSError as copy_exc:
+            debug_exception("settings", "could not copy the damaged settings", copy_exc)
+        else:
+            return {"streams": [], "settings": {}, "damaged_copy": damaged_copy}
     return {"streams": [], "settings": {}}
 
 def save_streams(stream_items: dict) -> None:
@@ -3255,9 +3263,15 @@ def save_streams(stream_items: dict) -> None:
             for item in stream_items.values()
         ],
     }
+    # Write a new file first, so a crash halfway never damages the current one.
+    save_file = os.path.realpath(SAVE_FILE)
+    new_file = f"{save_file}.new"
     try:
-        with open(SAVE_FILE, "w", encoding="utf-8") as f:
+        with open(new_file, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(new_file, save_file)
         debug_log(
             "settings",
             f"saved {len(stream_items)} stream(s) and settings to {SAVE_FILE}",
@@ -4380,6 +4394,7 @@ class StreamDownloaderGUI(QMainWindow):
         self._disk_space_timer = QTimer(self)
         self._disk_space_timer.timeout.connect(self._update_disk_space_info)
         self._disk_space_timer.start(30000)
+        self._loading_saved_streams = True
         self._load_saved_streams()
         self._update_download_info()
         self._update_browser_unset_banner()
@@ -4414,8 +4429,6 @@ class StreamDownloaderGUI(QMainWindow):
         global MINIMUM_FREE_SPACE_GB, FILENAME_TEMPLATE
         global DEBUG_LOGGING_ENABLED
         saved = load_saved_streams()
-        if not saved:
-            return
         settings = saved.get("settings", {})
 
         saved_debug_logging = settings.get("debug_logging_enabled")
@@ -4642,18 +4655,29 @@ class StreamDownloaderGUI(QMainWindow):
             auto = entry["auto_start"]
             self._add_stream(url=url, auto_start=auto, silent=True)
 
+        self._loading_saved_streams = False
         if migrated_filename_template:
             self._save()
 
-        if saved:
-            restored_count = len(saved.get("streams", []))
-            if restored_count:
-                self._log_msg(
-                    f"📂 Restored {restored_count} stream(s) from last session",
-                    "#888"
-                )
+        if saved.get("damaged_copy"):
+            self._log_msg(
+                "⚠ The saved settings and stream list were damaged and could not be "
+                f"loaded. A copy is in {saved['damaged_copy']}",
+                "#ffb74d",
+            )
+
+        restored_count = len(saved.get("streams", []))
+        if restored_count:
+            self._log_msg(
+                f"📂 Restored {restored_count} stream(s) from last session",
+                "#888"
+            )
 
     def _save(self):
+        # Restoring the settings counts as changing them. Saving then would
+        # replace the list with one that isn't complete yet.
+        if self._loading_saved_streams:
+            return
         save_streams(self.stream_items)
 
     def _open_settings(self):
