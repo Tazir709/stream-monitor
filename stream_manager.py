@@ -4345,6 +4345,8 @@ class StreamDownloaderGUI(QMainWindow):
         )
 
         self.download_workers: Dict[str, DownloadWorker] = {}
+        # Still merging, but the room came back and has a new download.
+        self.background_merges: list[DownloadWorker] = []
         self.download_timers: Dict[str, DownloadTimer]   = {}
         self.stream_items: Dict[str, StreamItem]         = {}
         self.split_sessions: dict[str, dict[str, int]] = {}
@@ -5261,6 +5263,13 @@ class StreamDownloaderGUI(QMainWindow):
                 colors.get(status, "#aaa")
             )
 
+        if (
+            status == StreamStatus.ONLINE
+            and item.auto_start
+            and self._can_record_during_merge(url, came_back=old != status)
+        ):
+            self._move_merge_to_background(url)
+
         # Auto-start / force-stop logic
         if status == StreamStatus.ONLINE and item.auto_start and not item.download_active:
             self._log_msg(f"🎬 Auto-start: {item.username}", "#4CAF50")
@@ -5277,7 +5286,7 @@ class StreamDownloaderGUI(QMainWindow):
 
     def _on_resolution(self, url: str, res: str, fps: int):
         item = self.stream_items.get(url)
-        if not item:
+        if not item or self.sender() in self.background_merges:
             return
         debug_log("download", f"reported format for {item.username}: {res or 'unknown'} at {fps} fps")
         item.resolution = res
@@ -5322,7 +5331,7 @@ class StreamDownloaderGUI(QMainWindow):
         an offline result means the stream simply ended normally.
         """
         item = self.stream_items.get(url)
-        if item:
+        if item and self.sender() not in self.background_merges:
             item.pending_short_check = True
 
     def _on_auto_download_disabled(self, url: str):
@@ -5381,6 +5390,11 @@ class StreamDownloaderGUI(QMainWindow):
         self._browser_unset_banner.setVisible(not BROWSER)
 
     def _on_dl_finished(self, url: str):
+        sender = self.sender()
+        if sender in self.background_merges:
+            self.background_merges.remove(sender)
+            self._log_msg(f"✓ Finished merging: {sender.username}", "#4CAF50")
+            return
         worker = self.download_workers.get(url)
         item = self.stream_items.get(url)
         debug_log(
@@ -5437,7 +5451,11 @@ class StreamDownloaderGUI(QMainWindow):
         """Show 'Merging' and time it separately while FFmpeg saves the file,
         which can take minutes for a long recording."""
         item = self.stream_items.get(url)
-        if not item or item.merging == is_remuxing:
+        if (
+            not item
+            or item.merging == is_remuxing
+            or self.sender() in self.background_merges
+        ):
             return
         item.merging = is_remuxing
         self._update_status_label(item)
@@ -5446,6 +5464,46 @@ class StreamDownloaderGUI(QMainWindow):
             if timer:
                 timer.start_timer()
             self._log_msg(f"🎬 Merging recording: {item.username}", "#5b9bd5")
+            # See soon if the room is still live, in case the merge takes long.
+            QTimer.singleShot(5000, lambda: self._check_during_merge(url))
+
+    def _check_during_merge(self, url: str):
+        item = self.stream_items.get(url)
+        if item and item.merging:
+            self.checker.force_check(url)
+
+    def _can_record_during_merge(self, url: str, came_back: bool) -> bool:
+        item = self.stream_items.get(url)
+        worker = self.download_workers.get(url)
+        return bool(
+            item
+            and item.merging
+            and worker
+            and worker.is_remuxing
+            # Without the time, both recordings would get the same file name.
+            and "{time}" in worker.filename_template
+            # A split recording starts its next segment by itself.
+            and url not in self.split_sessions
+            # Don't restart right after Stop, only if the room left and came back.
+            and (came_back or not worker.manual_stop)
+        )
+
+    def _move_merge_to_background(self, url: str):
+        """Free the room for a new download while its last one is merging."""
+        item = self.stream_items[url]
+        self.background_merges.append(self.download_workers.pop(url))
+        item.merging = False
+        item.download_active = False
+        item.download_start_time = 0
+        timer = self.download_timers.get(url)
+        if timer:
+            timer.stop_timer()
+        self._update_status_label(item)
+        self._update_dl_ui(url, False)
+        self._log_msg(
+            f"🎬 {item.username} is live again; merging its last recording in the background",
+            "#5b9bd5",
+        )
 
     # ── Helpers ─────────────────────────────────
 
@@ -5749,6 +5807,8 @@ class StreamDownloaderGUI(QMainWindow):
             if worker and not self._wait_for_stop(worker):
                 still_running.append(url)
         self.download_workers = {url: w for url, w in self.download_workers.items() if url in still_running}
+        for worker in self.background_merges:
+            self._wait_for_stop(worker)
 
         self.checker.stop()
         self._wait_for_stop(self.checker)
@@ -5761,10 +5821,11 @@ class StreamDownloaderGUI(QMainWindow):
         debug_log("lifecycle", "worker shutdown complete")
 
     def closeEvent(self, event: QEvent):
-        if self.download_workers:
+        active = len(self.download_workers) + len(self.background_merges)
+        if active:
             ans = QMessageBox.question(
                 self, "Exit",
-                f"Stop {len(self.download_workers)} active download(s) and exit?",
+                f"Stop {active} active download(s) and exit?",
                 QMessageBox.Yes | QMessageBox.No
             )
             if ans != QMessageBox.Yes:
