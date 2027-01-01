@@ -311,15 +311,6 @@ def _select_master_variant(
     )
 
 
-def pick_highest_quality(
-    master_text: str,
-    master_url: str,
-    max_resolution: str = "3840x2160",
-) -> str:
-    """Return the selected video's absolute playlist URL."""
-    return _select_master_variant(master_text, master_url, max_resolution).video_url
-
-
 def check_status(
     url: str,
     context: SiteCheckContext,

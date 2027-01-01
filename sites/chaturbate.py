@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -358,7 +359,10 @@ def _retry_chaturbate_request(
             assert last_error is not None
             raise last_error
 
-        delay = _REQUEST_RETRY_BASE_DELAY * (2 ** (attempt - 1))
+        # Vary it, so rooms that failed together don't all retry together.
+        delay = (
+            _REQUEST_RETRY_BASE_DELAY * (2 ** (attempt - 1)) * random.uniform(0.5, 1.5)
+        )
         if isinstance(last_error, CurlHTTPError):
             reason = f"HTTP {last_error.status}"
         else:

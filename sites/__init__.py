@@ -1,6 +1,6 @@
 """Site adapter and policy registry exports."""
 
-from .base import SiteCheckContext, SiteContext, SitePolicy, SiteStatus, extract_username
+from .base import SiteCheckContext, SitePolicy, SiteStatus, extract_username
 from .bongacams_ru4 import BongaCamsRu4SiteAdapter
 from .registry import (
 	check_args_for_url,
@@ -16,7 +16,6 @@ from .registry import (
 )
 
 __all__ = [
-	"SiteContext",
 	"SiteCheckContext",
 	"SitePolicy",
 	"SiteStatus",

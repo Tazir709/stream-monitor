@@ -140,15 +140,6 @@ STREAM_STATUS_IDLE = "idle"
 STREAM_STATUS_OFF = "off"
 STREAM_STATUS_VIRTUAL_PRIVATE = "virtualPrivate"
 
-# Statuses that are inaccessible for downloading
-INACCESSIBLE_STATUSES = {
-    STREAM_STATUS_GROUP_SHOW,
-    STREAM_STATUS_PRIVATE,
-    STREAM_STATUS_P2P,
-    STREAM_STATUS_P2P_VOICE,
-    STREAM_STATUS_VIRTUAL_PRIVATE,
-}
-
 def get_user_agent_headers(user_agent: Optional[str] = None):
     """Return request headers with the configured GUI user-agent applied."""
     request_headers = HEADERS.copy()
@@ -228,7 +219,6 @@ class DownloadProgress:
     segment_count: int
     bytes_downloaded: int
     total_segments: Optional[int] = None
-    current_segment: Optional[int] = None
     status: str = "downloading"  # "downloading", "remuxing", "finished", "error"
 
 
@@ -459,7 +449,6 @@ class StripchatDownloader(QThread):
                             self.progress_signal.emit(DownloadProgress(
                                 segment_count=segment_count,
                                 bytes_downloaded=bytes_downloaded,
-                                current_segment=sequence,
                             ))
 
                             if (
@@ -1077,10 +1066,6 @@ class StripchatSiteAdapter:
     def preview_data(cls, url: str, user_agent: Optional[str] = None) -> Optional[tuple[bytes, int, int]]:
         frame = cls.preview(url, user_agent=user_agent)
         return (frame.image, frame.width, frame.height) if frame else None
-
-    @staticmethod
-    def supports_download() -> bool:
-        return True
 
     def download(
         self,
