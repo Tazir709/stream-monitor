@@ -100,7 +100,7 @@ Paste a model's profile URL into the **Add Stream** field. The `https://` prefix
 
 - **General:** download folders, low-disk-space fallback, auto-restart protection, and bandwidth limits.
 - **Browser & Cookies:** browser/profile, optional exported cookies file, and User-Agent.
-- **Recording:** maximum resolution and FPS, filename template, and optional file-size splitting.
+- **Recording:** maximum resolution and FPS, filename template, optional file-size splitting, and merging Chaturbate video and audio while recording instead of at the end.
 - **Debug Console:** optional detailed logging, live level-filtered output, copy/export, and clear-view controls. Clearing the viewer does not clear the session log.
 
 Settings are saved automatically. The default filename template is `{username} {date} {time}`; recordings are already organized into a folder for each model. Templates support `{site}`, `{username}`, `{date}`, `{time}`, `{resolution}`, and `{fps}`. Use forward slashes (`/`) to define folders from the selected output directory, for example `{site}/{username}/{username} {date} {time}`. If a name is already taken, `_001`, `_002` and so on is added to it.
