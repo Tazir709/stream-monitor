@@ -893,7 +893,6 @@ class StreamItem:
     merging: bool = False  # download finished, FFmpeg is still saving the file
     row: int = -1
     last_check_time: float = 0
-    download_start_time: float = 0
     resolution: str = ""
     fps: int = 30  # best-known fps for `resolution` -- probe-based until the live output reveals the real value
     pending_short_check: bool = False
@@ -5138,7 +5137,6 @@ class StreamDownloaderGUI(QMainWindow):
             f"during_split={during_split_enabled}, segment={segment_number}",
         )
         item.download_active = True
-        item.download_start_time = time.time()
 
         timer = self.download_timers.get(url)
         if timer:
@@ -5498,8 +5496,6 @@ class StreamDownloaderGUI(QMainWindow):
             and item.merging
             and worker
             and worker.is_remuxing
-            # Without the time, both recordings would get the same file name.
-            and "{time}" in worker.filename_template
             # A split recording starts its next segment by itself.
             and url not in self.split_sessions
             # Don't restart right after Stop, only if the room left and came back.
@@ -5512,7 +5508,6 @@ class StreamDownloaderGUI(QMainWindow):
         self.background_merges.append(self.download_workers.pop(url))
         item.merging = False
         item.download_active = False
-        item.download_start_time = 0
         timer = self.download_timers.get(url)
         if timer:
             timer.stop_timer()
@@ -5569,7 +5564,6 @@ class StreamDownloaderGUI(QMainWindow):
         if item:
             item.download_active = False
             item.merging = False
-            item.download_start_time = 0
             self._update_dl_ui(url, False)
         self._update_download_info()
         self._process_queued_streams()
